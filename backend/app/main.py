@@ -1,6 +1,17 @@
 
+from sqlalchemy import text
+from app.db.database import engine
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from app.api.routes import projects
+from app.api.routes import tasks
+from app.api.routes import agent_runs
+from app.api.routes import messages
+from app.api.routes import events
+
+
+
+
 
 app = FastAPI(title="AI Software Engineering Platform")
 
@@ -10,12 +21,19 @@ app.add_middleware(
     allow_origins=["http://localhost:5173"],
     allow_credentials=True,
     allow_methods=["*"],
-    allow_headers=["*"],
+    allow_headers=["*"]
 )
 
+# Register API routes
+app.include_router(projects.router, prefix="/api")
+app.include_router(tasks.router, prefix="/api")
+app.include_router(agent_runs.router, prefix="/api")
+app.include_router(messages.router, prefix="/api")
+app.include_router(events.router, prefix="/api")
 @app.get("/")
 def home():
     return {"message": "Backend is running"}
+
 
 @app.get("/health")
 def health():
@@ -23,3 +41,23 @@ def health():
         "status": "healthy",
         "service": "backend"
     }
+
+
+@app.get("/db-check")
+def database_check():
+    try:
+        with engine.connect() as connection:
+            result = connection.execute(text("SELECT 1"))
+            value = result.scalar()
+
+        return {
+            "status": "connected",
+            "database": "Neon PostgreSQL",
+            "test_query": value
+        }
+
+    except Exception as e:
+        return {
+            "status": "failed",
+            "error": str(e)
+        }
