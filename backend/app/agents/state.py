@@ -1,28 +1,58 @@
-
-from typing import TypedDict
+from typing import Any, NotRequired, TypedDict
 
 
 class AgentState(TypedDict):
-    # Original user request
+
+    # User request
     task: str
 
-    # Planner output
-    plan: str
+    # Repository
+    repository_url: NotRequired[str]
+    repository_branch: NotRequired[str]
+    repository_status: NotRequired[str]
+    repository_context: NotRequired[str]
+    workspace_status: NotRequired[str]
 
-    # Coder output
-    code_changes: str
+    # Planning and coding
+    plan: NotRequired[str]
+    code_changes: NotRequired[str]
+    changed_files: NotRequired[list[str]]
 
-    # Reviewer output
-    review_feedback: str
-    is_approved: bool
+    # Code review
+    review_feedback: NotRequired[str]
+    is_approved: NotRequired[bool]
 
-    # Tester output
-    test_results: str
-    tests_passed: bool
+    # Docker sandbox
+    sandbox_id: NotRequired[str]
+    execution_output: NotRequired[str]
+    execution_exit_code: NotRequired[int]
+    execution_status: NotRequired[str]
 
-    # Debugging and retry management
-    retry_count: int
-    max_retries: int
+    # Project analysis
+    project_info: NotRequired[dict[str, Any]]
+    dependency_status: NotRequired[str]
 
-    # Final response
-    final_response: str
+    # Application
+    application_status: NotRequired[str]
+    application_url: NotRequired[str]
+
+    # Browser
+    browser_status: NotRequired[str]
+    browser_url: NotRequired[str]
+    browser_title: NotRequired[str]
+    browser_content: NotRequired[str]
+    browser_screenshot: NotRequired[str]
+    browser_console_errors: NotRequired[list[str]]
+    browser_page_errors: NotRequired[list[str]]
+
+    # Testing
+    test_results: NotRequired[str]
+    tests_passed: NotRequired[bool]
+
+    # Debugging
+    retry_count: NotRequired[int]
+    max_retries: NotRequired[int]
+    errors: NotRequired[list[str]]
+
+    # Final result
+    final_response: NotRequired[str]

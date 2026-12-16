@@ -1,65 +1,97 @@
 
+import uuid
+
 from app.sandbox.providers.docker_provider import DockerProvider
 
 
-def test_sandbox():
+def test_persistent_shells():
+
     provider = DockerProvider()
-    sandbox_id = "handover-test-001"
+    sandbox_id = f"handover-test-{uuid.uuid4().hex[:8]}"
+
+    shell1 = None
+    shell2 = None
 
     try:
-        # 1. Create a sandbox
+        # 1. Create one Docker container.
         container_id = provider.create(sandbox_id)
-        container = provider.sandboxes[sandbox_id]
-
-        result = container.exec_run(
-            ["sh", "-c", "ls -ld /workspace && touch /workspace/test.txt && ls -l /workspace"]
-        )
-        print("Workspace inspection:", result.output.decode())
-        print("Workspace exit code:", result.exit_code)
         print("Sandbox created:", container_id)
 
-        # 2. Write a Python file
+        # 2. Start two persistent shells.
+        shell1 = provider.start_shell(sandbox_id)
+        shell2 = provider.start_shell(sandbox_id)
+
+        print("Shell 1:", shell1)
+        print("Shell 2:", shell2)
+
+        assert len(provider.list_shells(sandbox_id)) == 2
+
+        # 3. Set environment variable and change directory in shell 1.
+        result = provider.send_to_shell(
+            sandbox_id,
+            shell1,
+            "export HANDOVER_TEST=hello_from_shell1 && cd /tmp"
+        )
+
+        print("Shell 1 setup:", result)
+        assert result["exit_code"] == 0
+
+        # 4. Run another command in the SAME shell.
+        # The variable and current directory should remain.
+        result = provider.send_to_shell(
+            sandbox_id,
+            shell1,
+            'printf "%s|%s" "$HANDOVER_TEST" "$PWD"'
+        )
+
+        print("Persistent state:", result)
+
+        assert result["exit_code"] == 0
+        assert "hello_from_shell1" in result["output"]
+        assert "/tmp" in result["output"]
+
+        # 5. Create a file in the shared workspace.
         provider.write_file(
             sandbox_id,
-            "src/main.py",
-            'print("Hello from HandOver Sandbox!")'
-        )
-        print("File written successfully.")
-
-        # 3. Read the file
-        content = provider.read_file(sandbox_id, "src/main.py")
-        print("File content:", content)
-
-        container = provider.sandboxes[sandbox_id]
-
-        inspection = container.exec_run(
-            ["sh", "-c", "pwd; ls -la /workspace; ls -la /workspace/src"]
+            "shared.txt",
+            "Hello from shared workspace!"
         )
 
-        print("Filesystem inspection:")
-        print(inspection.output.decode())
-
-        # 4. Execute the Python file
-        result = provider.execute_command(
+        # 6. Read that same file from shell 2.
+        result = provider.send_to_shell(
             sandbox_id,
-            "python src/main.py"
+            shell2,
+            "cat /workspace/shared.txt"
         )
 
-        print("Command output:", result["output"])
-        print("Exit code:", result["exit_code"])
+        print("Shared workspace:", result)
 
-        # 5. Verify the result
-        assert content == 'print("Hello from HandOver Sandbox!")'
         assert result["exit_code"] == 0
-        assert "Hello from HandOver Sandbox!" in result["output"]
+        assert "Hello from shared workspace!" in result["output"]
 
-        print("All sandbox tests passed!")
+        # 7. Close shell 1 only.
+        provider.close_shell(sandbox_id, shell1)
+        shell1 = None
+
+        assert len(provider.list_shells(sandbox_id)) == 1
+
+        # 8. Shell 2 and the shared workspace should still work.
+        result = provider.send_to_shell(
+            sandbox_id,
+            shell2,
+            "cat /workspace/shared.txt"
+        )
+
+        assert result["exit_code"] == 0
+        assert "Hello from shared workspace!" in result["output"]
+
+        print("\nALL PERSISTENT SHELL TESTS PASSED!")
 
     finally:
-        # Always clean up the container
+        # Closing the sandbox also closes all remaining shells.
         provider.terminate(sandbox_id)
         print("Sandbox terminated.")
 
 
 if __name__ == "__main__":
-    test_sandbox()
+    test_persistent_shells()

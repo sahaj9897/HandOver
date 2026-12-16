@@ -1,88 +1,129 @@
-
 from langgraph.graph import StateGraph, START, END
 
 from app.agents.state import AgentState
 
 from app.agents.nodes import (
+    prepare_workspace_node,
     planner_node,
     coder_node,
     reviewer_node,
+    executor_node,
     tester_node,
     debugger_node,
-    final_response_node
+    final_response_node,
 )
 
 
+# --------------------------------------------------
+# WORKSPACE ROUTER
+# --------------------------------------------------
+
+def workspace_router(state: AgentState):
+
+    if state.get("workspace_status") == "ready":
+        return "planner"
+
+    return "final"
+
+
+# --------------------------------------------------
+# REVIEW ROUTER
+# --------------------------------------------------
+
 def review_router(state: AgentState):
-    """
-    Decide whether to proceed, debug, or stop.
-    """
 
-    if state["is_approved"]:
-        return "tester"
+    if state.get("is_approved", False):
+        return "executor"
 
-    if state["retry_count"] < state["max_retries"]:
+    if state.get("retry_count", 0) < state.get("max_retries", 2):
         return "debugger"
 
     return "final"
 
+
+# --------------------------------------------------
+# TEST ROUTER
+# --------------------------------------------------
 
 def test_router(state: AgentState):
-    """
-    Actual test execution is not implemented yet.
-    Never proceed to Git based on an unexecuted test plan.
-    """
 
-    if state["tests_passed"]:
+    if state.get("tests_passed", False):
         return "final"
 
-    if state["retry_count"] < state["max_retries"]:
+    if state.get("retry_count", 0) < state.get("max_retries", 2):
         return "debugger"
 
     return "final"
 
+
+# --------------------------------------------------
+# BUILD GRAPH
+# --------------------------------------------------
 
 def build_graph(checkpointer=None):
 
     workflow = StateGraph(AgentState)
 
-    # Register agents
+    # Infrastructure preparation
+    workflow.add_node(
+        "prepare_workspace",
+        prepare_workspace_node,
+    )
+
+    # AI agents
     workflow.add_node("planner", planner_node)
     workflow.add_node("coder", coder_node)
     workflow.add_node("reviewer", reviewer_node)
+    workflow.add_node("executor", executor_node)
     workflow.add_node("tester", tester_node)
     workflow.add_node("debugger", debugger_node)
     workflow.add_node("final", final_response_node)
 
-    # Main workflow
-    workflow.add_edge(START, "planner")
+    # Initial flow
+    workflow.add_edge(
+        START,
+        "prepare_workspace",
+    )
+
+    workflow.add_conditional_edges(
+        "prepare_workspace",
+        workspace_router,
+        {
+            "planner": "planner",
+            "final": "final",
+        },
+    )
+
     workflow.add_edge("planner", "coder")
     workflow.add_edge("coder", "reviewer")
 
-    # Review routing
+    # Review decision
     workflow.add_conditional_edges(
         "reviewer",
         review_router,
         {
-            "tester": "tester",
+            "executor": "executor",
             "debugger": "debugger",
-            "final": "final"
-        }
+            "final": "final",
+        },
     )
 
-    # Testing routing
+    # Execution and verification
+    workflow.add_edge("executor", "tester")
+
     workflow.add_conditional_edges(
         "tester",
         test_router,
         {
             "debugger": "debugger",
-            "final": "final"
-        }
+            "final": "final",
+        },
     )
 
-    # Debugging loop
+    # Retry loop
     workflow.add_edge("debugger", "coder")
 
+    # Cleanup and finish
     workflow.add_edge("final", END)
 
     return workflow.compile(

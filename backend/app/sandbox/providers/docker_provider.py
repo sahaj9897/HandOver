@@ -1,56 +1,521 @@
+
+import base64
+import re
+import socket
+import threading
+import time
+import uuid
+
+from pathlib import PurePosixPath
+from typing import Any
+
 import docker
 from docker.errors import DockerException, NotFound
-import base64
-from pathlib import PurePosixPath
 
 from app.sandbox.base import SandboxProvider
 
+
 class DockerProvider(SandboxProvider):
+
     def __init__(self):
         self.client = docker.from_env()
-        self.sandboxes = {}
+
+        self.sandboxes: dict[str, Any] = {}
+
+        # sandbox_id -> shell_id -> session information
+        self.shells: dict[str, dict[str, dict[str, Any]]] = {}
+
+        self.lock = threading.RLock()
+
+    # --------------------------------------------------
+    # INTERNAL HELPERS
+    # --------------------------------------------------
+
+    def _get_container(self, sandbox_id: str):
+
+        container = self.sandboxes.get(sandbox_id)
+
+        if container is None:
+            raise ValueError(f"Sandbox not found: {sandbox_id}")
+
+        container.reload()
+
+        if container.status != "running":
+            raise RuntimeError(
+                f"Sandbox is not running: {sandbox_id}"
+            )
+
+        return container
+
+    def _validate_path(self, path: str) -> PurePosixPath:
+
+        file_path = PurePosixPath(path)
+
+        if (
+            not path
+            or file_path.is_absolute()
+            or ".." in file_path.parts
+            or not file_path.parts
+        ):
+            raise ValueError("Invalid workspace path")
+
+        return file_path
+
+    def _get_shell(self, sandbox_id: str, shell_id: str):
+
+        sessions = self.shells.get(sandbox_id, {})
+        session = sessions.get(shell_id)
+
+        if session is None:
+            raise ValueError(f"Shell not found: {shell_id}")
+
+        if session["closed"]:
+            raise RuntimeError(f"Shell is closed: {shell_id}")
+
+        return session
+
+
+    # --------------------------------------------------
+    # BACKGROUND OUTPUT READER
+    # --------------------------------------------------
+
+    def _reader(self, session: dict[str, Any]) -> None:
+        """
+        Continuously read output from a persistent Docker shell.
+        Handles Windows named-pipe disconnections gracefully.
+        """
+        raw_socket = session["socket"]
+        condition = session["condition"]
+
+        try:
+            while not session["stop_reader"]:
+                try:
+                    data = raw_socket.recv(4096)
+                except Exception:
+                    # Windows may raise pywintypes.error
+                    # when a Docker named pipe is closed.
+                    break
+
+                if not data:
+                    break
+
+                with condition:
+                    session["buffer"].append(
+                        data.decode("utf-8", errors="replace")
+                    )
+                    condition.notify_all()
+
+        finally:
+            with condition:
+                session["reader_stopped"] = True
+                condition.notify_all()
+
+    # --------------------------------------------------
+    # CREATE SANDBOX
+    # --------------------------------------------------
+
 
     def create(self, sandbox_id: str):
-        container = self.client.containers.run(
-            image="python:3.9-slim",
-            command="sleep infinity",
-            detach=True,
-            name=f"handover-{sandbox_id}",
-            mem_limit="512m",
-            cpu_period=100000,
-            cpu_quota=50000,
-            network_disabled=True,
-            read_only=False,
-            tmpfs={"/workspace":"rw,exec,nosuid,size=256m"},
-            working_dir="/workspace",
-        )
+        """
+        Create an isolated task container with:
+        - A persistent Docker volume for its workspace.
+        - A dedicated Docker network for browser communication.
+        """
 
-        self.sandboxes[sandbox_id] = container
-        return container.id
+        safe_id = re.sub(r"[^a-zA-Z0-9_.-]", "-", sandbox_id)
 
-    def execute_command(self, sandbox_id: str, command: str):
-        container = self.sandboxes[sandbox_id]
+        if not safe_id or len(safe_id) > 50:
+            raise ValueError("Invalid sandbox ID")
+
+        volume_name = f"handover-workspace-{safe_id}"
+        network_name = f"handover-network-{safe_id}"
+        container_name = f"handover-task-{safe_id}"
+
+        with self.lock:
+            if sandbox_id in self.sandboxes:
+                raise ValueError(f"Sandbox already exists: {sandbox_id}")
+
+            volume = None
+            network = None
+            container = None
+
+            try:
+                volume = self.client.volumes.create(
+                    name=volume_name
+                )
+
+                network = self.client.networks.create(
+                    name=network_name,
+                    driver="bridge",
+                    internal=False
+                )
+
+                container = self.client.containers.run(
+                    image="handover-task:1.0.0",
+                    command="sleep infinity",
+                    detach=True,
+                    name=container_name,
+                    mem_limit="512m",
+                    cpu_period=100000,
+                    cpu_quota=50000,
+                    network=network.name,
+                     
+                    volumes={
+                        volume.name: {
+                            "bind": "/workspace",
+                            "mode": "rw"
+                        }
+                    },
+                    working_dir="/workspace"
+                )
+
+                self.sandboxes[sandbox_id] = container
+                self.shells[sandbox_id] = {}
+
+                return container.id
+
+            except Exception:
+                if container is not None:
+                    try:
+                        container.remove(force=True)
+                    except Exception:
+                        pass
+
+                if network is not None:
+                    try:
+                        network.remove()
+                    except Exception:
+                        pass
+
+                if volume is not None:
+                    try:
+                        volume.remove(force=True)
+                    except Exception:
+                        pass
+
+                raise
+
+    # --------------------------------------------------
+    # ONE-TIME COMMAND EXECUTION
+    # --------------------------------------------------
+
+    def execute_command(
+        self,
+        sandbox_id: str,
+        command: str
+    ) -> dict[str, Any]:
+
+        container = self._get_container(sandbox_id)
 
         result = container.exec_run(
             ["sh", "-c", command],
             workdir="/workspace",
+            demux=False
         )
 
-        return{
-            "exit_code":result.exit_code,
-            "output":result.output.decode("utf-8",errors="replace"),
+        output = result.output
+
+        if isinstance(output, bytes):
+            output = output.decode(
+                "utf-8",
+                errors="replace"
+            )
+
+        return {
+            "exit_code": result.exit_code,
+            "output": output
         }
 
-    
+    # --------------------------------------------------
+    # START PERSISTENT SHELL
+    # --------------------------------------------------
 
+    def start_shell(self, sandbox_id: str) -> str:
 
-    def write_file(self, sandbox_id: str, path: str, content: str) -> None:
-        container = self.sandboxes[sandbox_id]
+        container = self._get_container(sandbox_id)
 
-        file_path = PurePosixPath(path)
+        exec_info = self.client.api.exec_create(
+            container.id,
 
-        if file_path.is_absolute() or ".." in file_path.parts or not file_path.parts:
-            raise ValueError("Invalid file path")
+            # Disable terminal echo before starting
+            # the interactive shell.
+            cmd=[
+                "sh",
+                "-c",
+                "stty -echo; exec sh -i"
+            ],
+
+            stdin=True,
+            tty=True,
+            stdout=True,
+            stderr=True,
+            workdir="/workspace"
+        )
+
+        exec_id = exec_info["Id"]
+
+        stream = self.client.api.exec_start(
+            exec_id,
+            socket=True,
+            tty=True
+        )
+
+        # Docker SDK may return a socket wrapper.
+        raw_socket = getattr(stream, "_sock", stream)
+
+        if not hasattr(raw_socket, "recv"):
+            stream.close()
+            raise RuntimeError(
+                "Could not obtain Docker shell socket"
+            )
+
+        shell_id = f"shell-{uuid.uuid4().hex[:12]}"
+
+        session = {
+            "exec_id": exec_id,
+            "stream": stream,
+            "socket": raw_socket,
+
+            "buffer": [],
+
+            "condition": threading.Condition(),
+            "command_lock": threading.Lock(),
+
+            "closed": False,
+            "stop_reader": False,
+            "reader_stopped": False,
+
+            "reader_thread": None
+        }
+
+        reader_thread = threading.Thread(
+            target=self._reader,
+            args=(session,),
+            daemon=True
+        )
+
+        session["reader_thread"] = reader_thread
+
+        with self.lock:
+
+            self.shells.setdefault(
+                sandbox_id,
+                {}
+            )
+
+            self.shells[sandbox_id][shell_id] = session
+
+        reader_thread.start()
+
+        return shell_id
+
+    # --------------------------------------------------
+    # SEND COMMAND TO EXISTING SHELL
+    # --------------------------------------------------
+
+    def send_to_shell(
+        self,
+        sandbox_id: str,
+        shell_id: str,
+        command: str,
+        timeout: int = 30
+    ) -> dict[str, Any]:
+
+        if not command or not command.strip():
+            raise ValueError("Command cannot be empty")
+
+        if timeout <= 0:
+            raise ValueError("Timeout must be positive")
+
+        session = self._get_shell(
+            sandbox_id,
+            shell_id
+        )
+
+        # Prevent two commands from overlapping
+        # in the same terminal.
+        with session["command_lock"]:
+
+            marker = (
+                f"__HANDOVER_DONE_{uuid.uuid4().hex}__"
+            )
+
+            payload = (
+                command
+                + "\n"
+                + f"__handover_exit=$?; "
+                  f"printf '\\n{marker}:%s\\n' "
+                  '"$__handover_exit"'
+                + "\n"
+            )
+
+            # Clear previous output.
+            with session["condition"]:
+                session["buffer"].clear()
+
+            try:
+
+                session["socket"].sendall(
+                    payload.encode("utf-8")
+                )
+
+            except OSError as exc:
+
+                raise RuntimeError(
+                    "Failed to send command to shell"
+                ) from exc
+
+            deadline = time.monotonic() + timeout
+
+            collected = ""
+
+            while True:
+
+                remaining = deadline - time.monotonic()
+
+                if remaining <= 0:
+
+                    return {
+                        "exit_code": None,
+                        "output": collected,
+                        "timed_out": True
+                    }
+
+                with session["condition"]:
+
+                    if session["buffer"]:
+
+                        collected += "".join(
+                            session["buffer"]
+                        )
+
+                        session["buffer"].clear()
+
+                    match = re.search(
+                        re.escape(marker) + r":(-?\d+)",
+                        collected
+                    )
+
+                    if match:
+
+                        output = collected[
+                            :match.start()
+                        ].strip("\r\n")
+
+                        return {
+                            "exit_code": int(match.group(1)),
+                            "output": output,
+                            "timed_out": False
+                        }
+
+                    if session["reader_stopped"]:
+
+                        return {
+                            "exit_code": None,
+                            "output": collected,
+                            "timed_out": False
+                        }
+
+                    session["condition"].wait(
+                        timeout=min(remaining, 0.2)
+                    )
+
+    # --------------------------------------------------
+    # READ AVAILABLE SHELL OUTPUT
+    # --------------------------------------------------
+
+    def read_shell_output(
+        self,
+        sandbox_id: str,
+        shell_id: str
+    ) -> str:
+
+        session = self._get_shell(
+            sandbox_id,
+            shell_id
+        )
+
+        with session["condition"]:
+
+            output = "".join(session["buffer"])
+            session["buffer"].clear()
+
+        return output
+
+    # --------------------------------------------------
+    # LIST ACTIVE SHELLS
+    # --------------------------------------------------
+
+    def list_shells(self, sandbox_id: str) -> list[str]:
+
+        return [
+            shell_id
+            for shell_id, session
+            in self.shells.get(sandbox_id, {}).items()
+            if not session["closed"]
+        ]
+
+    # --------------------------------------------------
+    # CLOSE ONE SHELL
+    # --------------------------------------------------
+
+    def close_shell(
+        self,
+        sandbox_id: str,
+        shell_id: str
+    ) -> None:
+
+        session = self.shells.get(
+            sandbox_id,
+            {}
+        ).get(shell_id)
+
+        if session is None or session["closed"]:
+            return
+
+        session["closed"] = True
+        session["stop_reader"] = True
+
+        try:
+
+            session["socket"].shutdown(
+                socket.SHUT_RDWR
+            )
+
+        except OSError:
+            pass
+
+        try:
+
+            session["stream"].close()
+
+        except Exception:
+            pass
+
+        thread = session["reader_thread"]
+
+        if thread and thread.is_alive():
+            thread.join(timeout=2)
+
+        self.shells[sandbox_id].pop(
+            shell_id,
+            None
+        )
+
+    # --------------------------------------------------
+    # WRITE FILE
+    # --------------------------------------------------
+
+    def write_file(
+        self,
+        sandbox_id: str,
+        path: str,
+        content: str
+    ) -> None:
+
+        container = self._get_container(sandbox_id)
+
+        file_path = self._validate_path(path)
 
         full_path = f"/workspace/{file_path}"
 
@@ -71,22 +536,27 @@ class DockerProvider(SandboxProvider):
         )
 
         if result.exit_code != 0:
+
             raise RuntimeError(
-                f"Failed to write file: {result.output.decode(errors='replace')}"
+                result.output.decode(
+                    "utf-8",
+                    errors="replace"
+                )
             )
 
-        print("File successfully written:", full_path)
+    # --------------------------------------------------
+    # READ FILE
+    # --------------------------------------------------
 
+    def read_file(
+        self,
+        sandbox_id: str,
+        path: str
+    ) -> str:
 
+        container = self._get_container(sandbox_id)
 
-
-    def read_file(self, sandbox_id: str, path: str) -> str:
-        container = self.sandboxes[sandbox_id]
-
-        file_path = PurePosixPath(path)
-
-        if file_path.is_absolute() or ".." in file_path.parts or not file_path.parts:
-            raise ValueError("Invalid file path")
+        file_path = self._validate_path(path)
 
         full_path = f"/workspace/{file_path}"
 
@@ -100,25 +570,56 @@ class DockerProvider(SandboxProvider):
         )
 
         if result.exit_code != 0:
+
             raise RuntimeError(
-                f"Failed to read file: {result.output.decode(errors='replace')}"
+                result.output.decode(
+                    "utf-8",
+                    errors="replace"
+                )
             )
 
         return result.output.decode("utf-8")
 
-        
+    # --------------------------------------------------
+    # TERMINATE SANDBOX
+    # --------------------------------------------------
 
-    def terminate(self, sandbox_id:str):
-        container = self.sandboxes.pop(sandbox_id,None)
 
-        if container is None:
-            return
+    def terminate(self, sandbox_id: str) -> None:
+        safe_id = re.sub(r"[^a-zA-Z0-9_.-]", "-", sandbox_id)
 
+        with self.lock:
+            shell_ids = list(
+                self.shells.get(sandbox_id, {}).keys()
+            )
+
+        for shell_id in shell_ids:
+            self.close_shell(sandbox_id, shell_id)
+
+        with self.lock:
+            container = self.sandboxes.pop(sandbox_id, None)
+            self.shells.pop(sandbox_id, None)
+
+        if container is not None:
+            try:
+                container.remove(force=True)
+            except NotFound:
+                pass
+
+        # Remove the task-specific network.
         try:
-            container.remove(force=True)
+            network = self.client.networks.get(
+                f"handover-network-{safe_id}"
+            )
+            network.remove()
         except NotFound:
             pass
-        except DockerException as exc:
-            raise RuntimeError(
-                f"Failed to terminate sandbox {sandbox_id}: {exc}"
-            ) from exc
+
+        # Remove the task-specific workspace volume.
+        try:
+            volume = self.client.volumes.get(
+                f"handover-workspace-{safe_id}"
+            )
+            volume.remove(force=True)
+        except NotFound:
+            pass
