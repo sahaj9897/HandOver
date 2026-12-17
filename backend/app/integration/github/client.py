@@ -248,3 +248,50 @@ def get_user_installation_repositories(
         url = response.links.get("next", {}).get("url")
 
     return repositories
+
+
+
+
+def get_repository_branches(
+    user_access_token: str,
+    owner: str,
+    repo: str,
+) -> list[dict]:
+    """Fetch all branches for a GitHub repository."""
+
+    url = (
+        f"{GITHUB_API_BASE_URL}/repos/"
+        f"{owner}/{repo}/branches"
+    )
+
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "Authorization": f"Bearer {user_access_token}",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+
+    branches = []
+
+    while url:
+        try:
+            response = httpx.get(
+                url,
+                headers=headers,
+                params={"per_page": 100} if not branches else None,
+                timeout=15.0,
+            )
+        except httpx.RequestError as exc:
+            raise GitHubAPIError(
+                "Could not connect to GitHub."
+            ) from exc
+
+        if response.status_code != 200:
+            raise GitHubAPIError(
+                f"GitHub API returned HTTP {response.status_code} "
+                "while fetching repository branches."
+            )
+
+        branches.extend(response.json())
+        url = response.links.get("next", {}).get("url")
+
+    return branches
