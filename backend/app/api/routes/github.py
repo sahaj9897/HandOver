@@ -16,13 +16,6 @@ from app.integration.github.oauth import (
     STATE_COOKIE_NAME,
 )
 
-from app.integration.github.client import (
-    get_user_installations,
-    create_installation_access_token,
-    get_installation_repositories,
-    get_authenticated_github_user,
-    GitHubAPIError,
-)
 
 from app.integration.github.connections import (
     save_github_connection,
@@ -31,10 +24,12 @@ from app.integration.github.connections import (
 )
 
 
+
 from app.integration.github.client import (
     get_user_installations,
     get_user_installation_repositories,
     get_authenticated_github_user,
+    get_repository_branches,
     GitHubAPIError,
 )
 
@@ -308,3 +303,73 @@ def disconnect_github(
     )
 
     return response
+
+
+
+
+@router.get("/repositories/{owner}/{repo}/branches")
+def get_github_repository_branches(
+    owner: str,
+    repo: str,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    """Retrieve branches for a selected GitHub repository."""
+
+    session_token = request.cookies.get(
+        settings.GITHUB_SESSION_COOKIE_NAME
+    )
+
+    if not session_token:
+        raise HTTPException(
+            status_code=401,
+            detail="GitHub is not connected.",
+        )
+
+    connection = get_github_connection_by_session(
+        db=db,
+        session_token=session_token,
+    )
+
+    if not connection:
+        raise HTTPException(
+            status_code=401,
+            detail="GitHub session is invalid or expired.",
+        )
+
+    try:
+        user_access_token = get_valid_github_access_token(
+            db=db,
+            connection=connection,
+        )
+
+        branches = get_repository_branches(
+            user_access_token=user_access_token,
+            owner=owner,
+            repo=repo,
+        )
+
+        return {
+            "repository": f"{owner}/{repo}",
+            "branches": [
+                {
+                    "name": branch["name"],
+                    "commit_sha": branch["commit"]["sha"],
+                    "protected": branch["protected"],
+                }
+                for branch in branches
+            ],
+        }
+
+    except GitHubAPIError:
+        raise HTTPException(
+            status_code=502,
+            detail="Could not retrieve branches from GitHub.",
+        )
+
+    except Exception:
+        logging.exception("Could not retrieve GitHub repository branches")
+        raise HTTPException(
+            status_code=500,
+            detail="An unexpected error occurred while retrieving branches.",
+        )
