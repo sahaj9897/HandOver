@@ -4,7 +4,6 @@ import json
 import uuid
 
 from pathlib import PurePosixPath
-
 from langchain.chat_models import init_chat_model
 
 from app.core.config import settings
@@ -209,11 +208,11 @@ def build_repository_context(manager, sandbox_id):
     context_parts = []
 
     total_chars = 0
-    max_total_chars = 35000
-    max_file_chars = 5000
+    max_total_chars = 6000
+    max_file_chars = 1000
 
     context_parts.append("REPOSITORY FILE TREE:")
-    context_parts.append("\n".join(files[:500]))
+    context_parts.append("\n".join(files[:100]))
 
     context_parts.append("\nRELEVANT FILE CONTENTS:")
 
@@ -346,12 +345,12 @@ def planner_node(state: AgentState):
             "human",
             f"""
 USER TASK:
-{state["task"]}
+{state["task"][:1500]}
 
 ACTUAL REPOSITORY CONTEXT:
 {repository_context}
 
-Analyze the repository and create an implementation plan.
+Analyze the repository and create a concise implementation plan.
 Do not generate code.
 """
         ),
@@ -377,22 +376,22 @@ def coder_node(state: AgentState):
             "human",
             f"""
 ORIGINAL TASK:
-{state["task"]}
+{state["task"][:1500]}
 
 REPOSITORY CONTEXT:
-{state.get("repository_context", "")[:25000]}
+{state.get("repository_context", "")[:4000]}
 
 IMPLEMENTATION PLAN:
-{state.get("plan", "")}
+{state.get("plan", "")[:2000]}
 
 PREVIOUS IMPLEMENTATION:
-{state.get("code_changes", "")[:15000]}
+{state.get("code_changes", "")[:5000]}
 
 REVIEW AND DEBUG FEEDBACK:
-{state.get("review_feedback", "")[:5000]}
+{state.get("review_feedback", "")[:2000]}
 
 PREVIOUS EXECUTION RESULTS:
-{state.get("test_results", "")[:5000]}
+{state.get("test_results", "")[:2000]}
 
 Generate the complete corrected implementation.
 
@@ -423,16 +422,16 @@ def reviewer_node(state: AgentState):
             "human",
             f"""
 TASK:
-{state["task"][:2000]}
+{state["task"][:1500]}
 
 PLAN:
-{state.get("plan", "")[:3000]}
+{state.get("plan", "")[:2000]}
 
 REPOSITORY CONTEXT:
-{state.get("repository_context", "")[:5000]}
+{state.get("repository_context", "")[:2000]}
 
 GENERATED IMPLEMENTATION:
-{state.get("code_changes", "")[:12000]}
+{state.get("code_changes", "")[:5000]}
 
 Review the implementation.
 """
@@ -823,7 +822,7 @@ def tester_node(state: AgentState):
                 "\nBROWSER CHECK COMPLETED.\n"
                 f"Page title: {state.get('browser_title', '')}\n"
                 f"Page content: "
-                f"{state.get('browser_content', '')[:3000]}\n"
+                f"{state.get('browser_content', '')[:1500]}\n"
                 f"Screenshot: "
                 f"{state.get('browser_screenshot', '')}\n"
                 f"Console errors: {console_errors}\n"
@@ -844,7 +843,7 @@ def tester_node(state: AgentState):
         test_results = (
             "VERIFICATION FAILED.\n"
             f"Exit code: {exit_code}\n"
-            f"Execution output:\n{output}\n"
+            f"Execution output:\n{output[:1500]}\n"
             f"Dependency status: "
             f"{state.get('dependency_status')}\n"
             f"Application status: "
@@ -874,22 +873,22 @@ def debugger_node(state: AgentState):
             "human",
             f"""
 ORIGINAL TASK:
-{state["task"][:3000]}
+{state["task"][:1500]}
 
 REPOSITORY CONTEXT:
-{state.get("repository_context", "")[:5000]}
+{state.get("repository_context", "")[:2000]}
 
 IMPLEMENTATION PLAN:
-{state.get("plan", "")[:3000]}
+{state.get("plan", "")[:2000]}
 
 GENERATED CODE:
-{state.get("code_changes", "")[:10000]}
+{state.get("code_changes", "")[:5000]}
 
 REVIEW FEEDBACK:
-{state.get("review_feedback", "")[:3000]}
+{state.get("review_feedback", "")[:2000]}
 
 EXECUTION AND TEST RESULTS:
-{state.get("test_results", "")[:5000]}
+{state.get("test_results", "")[:2000]}
 
 Suggest specific corrections for the Coder.
 """
@@ -903,7 +902,7 @@ Suggest specific corrections for the Coder.
 
 
 # --------------------------------------------------
-# FINAL RESPONSE AND CLEANUP
+# FINAL RESPONSE
 # --------------------------------------------------
 
 def final_response_node(state: AgentState):
@@ -952,21 +951,7 @@ def final_response_node(state: AgentState):
             "Review the feedback before proceeding."
         )
 
-    if sandbox_id:
-
-        try:
-
-            get_sandbox_manager().terminate_sandbox(
-                sandbox_id
-            )
-
-        except Exception as exc:
-
-            message += (
-                f" Sandbox cleanup warning: {exc}"
-            )
-
     return {
         "final_response": message,
-        "sandbox_id": None,
+        "sandbox_id": sandbox_id,
     }

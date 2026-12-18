@@ -10,7 +10,10 @@ from app.db.database import Base
 class Project(Base):
     __tablename__ = "projects"
 
-    id: Mapped[int] = mapped_column(primary_key=True, index=True)
+    id: Mapped[int] = mapped_column(
+        primary_key=True,
+        index=True
+    )
 
     name: Mapped[str] = mapped_column(
         String(255),
@@ -19,6 +22,16 @@ class Project(Base):
 
     description: Mapped[str | None] = mapped_column(
         Text,
+        nullable=True
+    )
+
+    repository_url: Mapped[str | None] = mapped_column(
+        String(500),
+        nullable=True
+    )
+
+    default_branch: Mapped[str | None] = mapped_column(
+        String(255),
         nullable=True
     )
 

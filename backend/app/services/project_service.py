@@ -9,7 +9,9 @@ from app.schemas.project import ProjectCreate
 def create_project(db: Session, data: ProjectCreate):
     project = Project(
         name=data.name,
-        description=data.description
+        description=data.description,
+        repository_url=data.repository_url,
+        default_branch=data.default_branch
     )
 
     db.add(project)
