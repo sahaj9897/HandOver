@@ -5,11 +5,10 @@ from urllib.parse import urlparse
 
 
 class RepositoryCloner:
-    """Clone public GitHub repositories into a Docker workspace."""
+    """Clone public or private GitHub repositories into a Docker workspace."""
 
     @staticmethod
     def validate_github_url(repository_url: str) -> str:
-
         if not isinstance(repository_url, str):
             raise ValueError("Repository URL must be a string.")
 
@@ -43,9 +42,7 @@ class RepositoryCloner:
         if owner in {".", ".."} or repository in {".", ".."}:
             raise ValueError("Invalid repository path.")
 
-        return (
-            f"https://github.com/{owner}/{repository}.git"
-        )
+        return f"https://github.com/{owner}/{repository}.git"
 
     def clone(
         self,
@@ -53,11 +50,13 @@ class RepositoryCloner:
         sandbox_id: str,
         repository_url: str,
         branch: str | None = None,
+        access_token: str | None = None,
     ) -> dict:
 
-        validated_url = self.validate_github_url(
-            repository_url
-        )
+        validated_url = self.validate_github_url(repository_url)
+
+        if branch and not re.fullmatch(r"[A-Za-z0-9_./-]+", branch):
+            raise ValueError("Invalid branch name.")
 
         command_parts = [
             "git",
@@ -67,43 +66,66 @@ class RepositoryCloner:
         ]
 
         if branch:
+            command_parts.extend(["--branch", branch])
 
-            if not re.fullmatch(
-                r"[A-Za-z0-9_./-]+",
-                branch,
-            ):
-                raise ValueError("Invalid branch name.")
-
-            command_parts.extend([
-                "--branch",
-                branch,
-            ])
-
-        command_parts.extend([
-            "--",
-            validated_url,
-            ".",
-        ])
+        command_parts.extend(["--", validated_url, "."])
 
         command = " ".join(
             shlex.quote(part)
             for part in command_parts
         )
 
-        result = manager.execute_command(
-            sandbox_id,
-            command,
-        )
+        askpass_path = ".handover-git-askpass.sh"
 
-        if result.get("exit_code") != 0:
-            raise RuntimeError(
-                "GitHub repository cloning failed:\n"
-                + result.get("output", "")
+        if access_token:
+            # Keep the token out of the Git command and repository URL.
+            askpass_script = (
+                "#!/bin/sh\n"
+                'case "$1" in\n'
+                '  *Username*) printf "%s\\n" "x-access-token" ;;\n'
+                '  *Password*) printf "%s\\n" '
+                + shlex.quote(access_token)
+                + " ;;\n"
+                '  *) exit 1 ;;\n'
+                "esac\n"
             )
 
-        return {
-            "status": "cloned",
-            "repository_url": validated_url,
-            "branch": branch,
-            "output": result.get("output", ""),
-        }
+            manager.write_file(
+                sandbox_id,
+                askpass_path,
+                askpass_script,
+            )
+
+            manager.execute_command(
+                sandbox_id,
+                f"chmod 700 {shlex.quote(askpass_path)}",
+            )
+
+            command = (
+                f"GIT_ASKPASS={shlex.quote('./' + askpass_path)} "
+                "GIT_TERMINAL_PROMPT=0 "
+                + command
+            )
+
+        try:
+            result = manager.execute_command(sandbox_id, command)
+
+            if result.get("exit_code") != 0:
+                raise RuntimeError(
+                    "GitHub repository cloning failed:\n"
+                    + result.get("output", "")
+                )
+
+            return {
+                "status": "cloned",
+                "repository_url": validated_url,
+                "branch": branch,
+                "output": result.get("output", ""),
+            }
+
+        finally:
+            if access_token:
+                manager.execute_command(
+                    sandbox_id,
+                    f"rm -f {shlex.quote(askpass_path)}",
+                )
