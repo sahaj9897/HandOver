@@ -1,21 +1,15 @@
-
 from datetime import datetime, timezone
 
-from app.sandbox.manager import SandboxManager
-from app.schemas.event import EventCreate
 from app.db.database import SessionLocal
 from app.models.task import Task
 from app.models.agent_run import AgentRun
+from app.schemas.event import EventCreate
 from app.services.event_service import create_event
+from app.sandbox.manager import SandboxManager
 from app.agents.graph import build_graph
 
 
 def run_agent_task(task_id: int, run_id: int):
-    """
-    Execute an existing LangGraph workflow in the background.
-    Uses its own database session.
-    """
-
     db = SessionLocal()
 
     try:
@@ -37,14 +31,23 @@ def run_agent_task(task_id: int, run_id: int):
                 agent_run_id=run.id,
                 event_type="workflow_started",
                 description="Agent workflow started.",
-                event_data={}
-            )
+                event_data={},
+            ),
         )
 
+        # Get the branch selected on the frontend.
+        run_input = run.input_data or {}
+
+        selected_branch = (
+            run_input.get("repository_branch")
+            or project.default_branch
+        )
+
+        # Initial state passed into LangGraph.
         initial_state = {
             "task": task.description or task.title,
             "repository_url": project.repository_url,
-            "repository_branch": project.default_branch,
+            "repository_branch": selected_branch,
             "retry_count": 0,
             "max_retries": 2,
         }
@@ -72,16 +75,14 @@ def run_agent_task(task_id: int, run_id: int):
 
         task.status = "failed" if task_failed else "completed"
 
-        # Save the workflow result before cleaning up Docker.
         db.commit()
 
-        # Clean up the sandbox after saving the result.
+        # Clean up the Docker sandbox after workflow completion.
         sandbox_id = result.get("sandbox_id")
 
         if sandbox_id:
             try:
                 SandboxManager().terminate_sandbox(sandbox_id)
-                print(f"Sandbox {sandbox_id} terminated successfully.")
             except Exception as exc:
                 print(f"Sandbox cleanup warning: {exc}")
 
@@ -91,7 +92,10 @@ def run_agent_task(task_id: int, run_id: int):
                 EventCreate(
                     agent_run_id=run.id,
                     event_type="workflow_failed",
-                    description="Agent workflow finished, but one or more steps failed.",
+                    description=(
+                        "Agent workflow finished, but one or more "
+                        "steps failed."
+                    ),
                     event_data={
                         "workspace_status": result.get("workspace_status"),
                         "execution_status": result.get("execution_status"),
@@ -114,13 +118,17 @@ def run_agent_task(task_id: int, run_id: int):
     except Exception as exc:
         db.rollback()
 
-        run = db.query(AgentRun).filter(
-            AgentRun.id == run_id
-        ).first()
+        run = (
+            db.query(AgentRun)
+            .filter(AgentRun.id == run_id)
+            .first()
+        )
 
-        task = db.query(Task).filter(
-            Task.id == task_id
-        ).first()
+        task = (
+            db.query(Task)
+            .filter(Task.id == task_id)
+            .first()
+        )
 
         if run:
             run.status = "failed"
@@ -139,8 +147,8 @@ def run_agent_task(task_id: int, run_id: int):
                     agent_run_id=run.id,
                     event_type="workflow_failed",
                     description=f"Agent workflow failed: {str(exc)}",
-                    event_data={"error": str(exc)}
-                )
+                    event_data={"error": str(exc)},
+                ),
             )
 
     finally:

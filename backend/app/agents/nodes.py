@@ -2,6 +2,8 @@
 import os
 import json
 import uuid
+import random
+import time
 
 from pathlib import PurePosixPath
 from langchain.chat_models import init_chat_model
@@ -79,6 +81,50 @@ def get_llm():
         model_provider=provider,
         temperature=settings.LLM_TEMPERATURE,
     )
+
+
+def invoke_llm_with_retry(llm, messages, max_retries=3):
+    """Invoke the model with bounded retries for temporary rate limits.
+
+    Non-rate-limit errors are raised immediately. A short exponential backoff
+    helps with transient 429 responses without hiding persistent quota issues.
+    """
+    for attempt in range(max_retries + 1):
+        try:
+            return llm.invoke(messages)
+        except Exception as exc:
+            status_code = getattr(exc, "status_code", None)
+            response = getattr(exc, "response", None)
+            if status_code is None and response is not None:
+                status_code = getattr(response, "status_code", None)
+
+            message = str(exc).lower()
+            is_rate_limit = (
+                status_code == 429
+                or "rate limit" in message
+                or "rate_limit_exceeded" in message
+            )
+
+            if not is_rate_limit or attempt >= max_retries:
+                raise
+
+            # Respect Retry-After when the provider supplies it.
+            retry_after = None
+            headers = getattr(response, "headers", None)
+            if headers:
+                retry_after = headers.get("retry-after")
+
+            try:
+                delay = float(retry_after) if retry_after else min(2 ** attempt, 8)
+            except (TypeError, ValueError):
+                delay = min(2 ** attempt, 8)
+
+            delay = max(1.0, min(delay, 30.0)) + random.uniform(0, 0.25)
+            print(
+                f"LLM rate limit reached. Retrying in {delay:.1f}s "
+                f"(attempt {attempt + 1}/{max_retries})."
+            )
+            time.sleep(delay)
 
 
 def response_text(response):
@@ -202,17 +248,17 @@ def build_repository_context(manager, sandbox_id):
 
         selected_files.append(path)
 
-        if len(selected_files) >= 20:
+        if len(selected_files) >= 12:
             break
 
     context_parts = []
 
     total_chars = 0
-    max_total_chars = 6000
-    max_file_chars = 1000
+    max_total_chars = 3000
+    max_file_chars = 600
 
     context_parts.append("REPOSITORY FILE TREE:")
-    context_parts.append("\n".join(files[:100]))
+    context_parts.append("\n".join(files[:60]))
 
     context_parts.append("\nRELEVANT FILE CONTENTS:")
 
@@ -339,16 +385,16 @@ def planner_node(state: AgentState):
 
     llm = get_llm()
 
-    response = llm.invoke([
+    response = invoke_llm_with_retry(llm, [
         ("system", PLANNER_PROMPT),
         (
             "human",
             f"""
 USER TASK:
-{state["task"][:1500]}
+{state["task"][:1000]}
 
 ACTUAL REPOSITORY CONTEXT:
-{repository_context}
+{repository_context[:3500]}
 
 Analyze the repository and create a concise implementation plan.
 Do not generate code.
@@ -370,28 +416,28 @@ def coder_node(state: AgentState):
 
     llm = get_llm()
 
-    response = llm.invoke([
+    response = invoke_llm_with_retry(llm, [
         ("system", CODER_PROMPT),
         (
             "human",
             f"""
 ORIGINAL TASK:
-{state["task"][:1500]}
+{state["task"][:1000]}
 
 REPOSITORY CONTEXT:
-{state.get("repository_context", "")[:4000]}
+{state.get("repository_context", "")[:3000]}
 
 IMPLEMENTATION PLAN:
-{state.get("plan", "")[:2000]}
+{state.get("plan", "")[:1500]}
 
 PREVIOUS IMPLEMENTATION:
-{state.get("code_changes", "")[:5000]}
+{state.get("code_changes", "")[:3500]}
 
 REVIEW AND DEBUG FEEDBACK:
-{state.get("review_feedback", "")[:2000]}
+{state.get("review_feedback", "")[:1200]}
 
 PREVIOUS EXECUTION RESULTS:
-{state.get("test_results", "")[:2000]}
+{state.get("test_results", "")[:1200]}
 
 Generate the complete corrected implementation.
 
@@ -416,22 +462,22 @@ def reviewer_node(state: AgentState):
 
     llm = get_llm()
 
-    response = llm.invoke([
+    response = invoke_llm_with_retry(llm, [
         ("system", REVIEWER_PROMPT),
         (
             "human",
             f"""
 TASK:
-{state["task"][:1500]}
+{state["task"][:1000]}
 
 PLAN:
-{state.get("plan", "")[:2000]}
+{state.get("plan", "")[:1500]}
 
 REPOSITORY CONTEXT:
-{state.get("repository_context", "")[:2000]}
+{state.get("repository_context", "")[:1500]}
 
 GENERATED IMPLEMENTATION:
-{state.get("code_changes", "")[:5000]}
+{state.get("code_changes", "")[:3500]}
 
 Review the implementation.
 """
@@ -867,28 +913,28 @@ def debugger_node(state: AgentState):
 
     llm = get_llm()
 
-    response = llm.invoke([
+    response = invoke_llm_with_retry(llm, [
         ("system", DEBUGGER_PROMPT),
         (
             "human",
             f"""
 ORIGINAL TASK:
-{state["task"][:1500]}
+{state["task"][:1000]}
 
 REPOSITORY CONTEXT:
-{state.get("repository_context", "")[:2000]}
+{state.get("repository_context", "")[:1500]}
 
 IMPLEMENTATION PLAN:
-{state.get("plan", "")[:2000]}
+{state.get("plan", "")[:1500]}
 
 GENERATED CODE:
-{state.get("code_changes", "")[:5000]}
+{state.get("code_changes", "")[:3500]}
 
 REVIEW FEEDBACK:
-{state.get("review_feedback", "")[:2000]}
+{state.get("review_feedback", "")[:1200]}
 
 EXECUTION AND TEST RESULTS:
-{state.get("test_results", "")[:2000]}
+{state.get("test_results", "")[:1200]}
 
 Suggest specific corrections for the Coder.
 """

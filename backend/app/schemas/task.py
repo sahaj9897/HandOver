@@ -1,5 +1,5 @@
-
 from datetime import datetime
+
 from pydantic import BaseModel, ConfigDict
 
 
@@ -7,6 +7,7 @@ class TaskCreate(BaseModel):
     project_id: int
     title: str
     description: str | None = None
+    repository_branch: str | None = None
 
 
 class TaskResponse(BaseModel):

@@ -585,41 +585,70 @@ class DockerProvider(SandboxProvider):
     # --------------------------------------------------
 
 
+    
     def terminate(self, sandbox_id: str) -> None:
         safe_id = re.sub(r"[^a-zA-Z0-9_.-]", "-", sandbox_id)
 
+        # 1. Close all persistent shells.
         with self.lock:
             shell_ids = list(
                 self.shells.get(sandbox_id, {}).keys()
             )
 
         for shell_id in shell_ids:
-            self.close_shell(sandbox_id, shell_id)
+            try:
+                self.close_shell(sandbox_id, shell_id)
+            except Exception as exc:
+                print(f"Shell cleanup warning: {exc}")
 
+        # 2. Remove the task container.
         with self.lock:
             container = self.sandboxes.pop(sandbox_id, None)
             self.shells.pop(sandbox_id, None)
 
         if container is not None:
             try:
-                container.remove(force=True)
+                container.remove(force=True, v=True)
             except NotFound:
                 pass
+            except Exception as exc:
+                print(f"Task container cleanup warning: {exc}")
 
-        # Remove the task-specific network.
+        # 3. Remove any remaining endpoints from this
+        # task-specific network, then remove the network.
+        network_name = f"handover-network-{safe_id}"
+
         try:
-            network = self.client.networks.get(
-                f"handover-network-{safe_id}"
-            )
+            network = self.client.networks.get(network_name)
+            network.reload()
+
+            for endpoint in list(network.attrs.get("Containers", {}).keys()):
+                try:
+                    network.disconnect(endpoint, force=True)
+                except NotFound:
+                    pass
+                except Exception as exc:
+                    print(
+                        f"Network endpoint cleanup warning "
+                        f"for {endpoint}: {exc}"
+                    )
+
             network.remove()
+
         except NotFound:
             pass
+        except Exception as exc:
+            print(f"Network cleanup warning: {exc}")
 
-        # Remove the task-specific workspace volume.
+        # 4. Remove the workspace volume last.
         try:
             volume = self.client.volumes.get(
                 f"handover-workspace-{safe_id}"
             )
             volume.remove(force=True)
+
         except NotFound:
             pass
+        except Exception as exc:
+            print(f"Volume cleanup warning: {exc}")
+

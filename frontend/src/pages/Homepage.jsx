@@ -1,4 +1,3 @@
-
 import { useState, useRef, useEffect } from "react";
 import {
     Workflow,
@@ -15,12 +14,16 @@ import {
     Loader2,
 } from "lucide-react";
 
-/* ---------- HandOver backend API ---------- */
+import {
+    getProjects,
+    createProject,
+    createTask,
+} from "../services/api";
 
-const API_BASE = "http://localhost:8000/api/github";
+const GITHUB_API = "http://localhost:8000/api/github";
 
 async function gh(path, options = {}) {
-    const res = await fetch(`${API_BASE}${path}`, {
+    const response = await fetch(`${GITHUB_API}${path}`, {
         ...options,
         credentials: "include",
         headers: {
@@ -29,11 +32,11 @@ async function gh(path, options = {}) {
         },
     });
 
-    const data = await res.json();
+    const data = await response.json();
 
-    if (!res.ok) {
+    if (!response.ok) {
         throw new Error(
-            data.detail || `Backend returned ${res.status}.`
+            data.detail || `GitHub request failed: ${response.status}`
         );
     }
 
@@ -47,13 +50,22 @@ const NAV = [
     [Settings, "Settings"],
 ];
 
-export default function HandOver({ onStartTask }) {
+function normalizeRepoUrl(url) {
+    return (url || "")
+        .trim()
+        .replace(/\.git$/i, "")
+        .replace(/\/+$/, "")
+        .toLowerCase();
+}
+
+export default function HandOver() {
     const [repos, setRepos] = useState(null);
     const [connected, setConnected] = useState(false);
 
     const [loading, setLoading] = useState(true);
     const [branchesLoading, setBranchesLoading] = useState(false);
     const [disconnecting, setDisconnecting] = useState(false);
+    const [submitting, setSubmitting] = useState(false);
 
     const [error, setError] = useState("");
     const [query, setQuery] = useState("");
@@ -64,14 +76,12 @@ export default function HandOver({ onStartTask }) {
 
     const [task, setTask] = useState("");
     const [started, setStarted] = useState(false);
+    const [createdTask, setCreatedTask] = useState(null);
 
     const latest = useRef(null);
 
-    /* ---------- Reset selection ---------- */
-
     const reset = (list) => {
         latest.current = null;
-
         setRepos(list);
         setSelected(null);
         setBranches([]);
@@ -79,17 +89,13 @@ export default function HandOver({ onStartTask }) {
         setQuery("");
         setError("");
         setStarted(false);
+        setCreatedTask(null);
         setBranchesLoading(false);
     };
 
-    /* ---------- GitHub OAuth ---------- */
-
     const connectGitHubOAuth = () => {
-        window.location.href =
-            "http://localhost:8000/api/github/connect";
+        window.location.href = `${GITHUB_API}/connect`;
     };
-
-    /* ---------- Load connected GitHub repositories ---------- */
 
     useEffect(() => {
         let cancelled = false;
@@ -115,24 +121,20 @@ export default function HandOver({ onStartTask }) {
 
                 if (cancelled) return;
 
-                const formattedRepos = data.repositories.map((r) => ({
-                    ...r,
-                    id: String(r.id),
+                const formattedRepos = data.repositories.map((repo) => ({
+                    ...repo,
+                    id: String(repo.id),
                     owner: {
-                        login: r.owner,
+                        login: repo.owner,
                     },
                     language: null,
                 }));
 
                 setRepos(formattedRepos);
             } catch (err) {
-                if (!cancelled) {
-                    setError(err.message);
-                }
+                if (!cancelled) setError(err.message);
             } finally {
-                if (!cancelled) {
-                    setLoading(false);
-                }
+                if (!cancelled) setLoading(false);
             }
         }
 
@@ -142,8 +144,6 @@ export default function HandOver({ onStartTask }) {
             cancelled = true;
         };
     }, []);
-
-    /* ---------- Disconnect GitHub ---------- */
 
     const disconnectGitHub = async () => {
         setDisconnecting(true);
@@ -164,13 +164,12 @@ export default function HandOver({ onStartTask }) {
         }
     };
 
-    /* ---------- Select repository and load branches ---------- */
+    const selectRepo = async (repo) => {
+        latest.current = repo.id;
 
-    const selectRepo = async (r) => {
-        latest.current = r.id;
-
-        setSelected(r);
+        setSelected(repo);
         setStarted(false);
+        setCreatedTask(null);
         setError("");
         setBranches([]);
         setBranch("");
@@ -178,43 +177,39 @@ export default function HandOver({ onStartTask }) {
 
         try {
             const data = await gh(
-                `/repositories/${encodeURIComponent(r.owner.login)}/${encodeURIComponent(r.name)}/branches`
+                `/repositories/${encodeURIComponent(repo.owner.login)}/${encodeURIComponent(repo.name)}/branches`
             );
 
-            if (latest.current !== r.id) return;
+            if (latest.current !== repo.id) return;
 
-            const names = data.branches.map((b) => b.name);
+            const names = data.branches.map((item) => item.name);
 
             setBranches(names);
 
             setBranch(
-                names.includes(r.default_branch)
-                    ? r.default_branch
+                names.includes(repo.default_branch)
+                    ? repo.default_branch
                     : names[0] || ""
             );
         } catch (err) {
-            if (latest.current === r.id) {
+            if (latest.current === repo.id) {
                 setError(err.message);
             }
         } finally {
-            if (latest.current === r.id) {
+            if (latest.current === repo.id) {
                 setBranchesLoading(false);
             }
         }
     };
 
-    /* ---------- Repository search ---------- */
-
-    const filtered = (repos || []).filter((r) =>
-        `${r.owner.login}/${r.name} ${r.description || ""}`
+    const filtered = (repos || []).filter((repo) =>
+        `${repo.owner.login}/${repo.name} ${repo.description || ""}`
             .toLowerCase()
             .includes(query.toLowerCase())
     );
 
-    /* ---------- Task readiness ---------- */
-
     const ready = Boolean(
-        selected && branch && task.trim()
+        selected && branch && task.trim() && !submitting
     );
 
     const steps = [
@@ -225,21 +220,53 @@ export default function HandOver({ onStartTask }) {
         ["Start task", started],
     ];
 
-    /* ---------- Start task ---------- */
-
-    const start = () => {
+    async function start() {
         if (!ready || started) return;
 
-        onStartTask?.({
-            repository: `${selected.owner.login}/${selected.name}`,
-            branch,
-            task: task.trim(),
-        });
+        setSubmitting(true);
+        setError("");
+        setCreatedTask(null);
 
-        setStarted(true);
-    };
+        try {
+            const repositoryUrl = `https://github.com/${selected.owner.login}/${selected.name}`;
 
-    /* ---------- UI ---------- */
+            // 1. Fetch existing projects from our backend.
+            const projects = await getProjects();
+
+            // 2. Reuse the project if this repository already exists.
+            let project = projects.find(
+                (item) =>
+                    normalizeRepoUrl(item.repository_url) ===
+                    normalizeRepoUrl(repositoryUrl)
+            );
+
+            // 3. Otherwise, create a project.
+            if (!project) {
+                project = await createProject({
+                    name: `${selected.owner.login}/${selected.name}`,
+                    description: selected.description || "",
+                    repository_url: repositoryUrl,
+                    default_branch: branch,
+                });
+            }
+
+            // 4. Create the task and send the selected branch.
+            const newTask = await createTask({
+                project_id: project.id,
+                title: task.trim().slice(0, 200),
+                description: task.trim(),
+                repository_branch: branch,
+            });
+
+            // 5. Only show success after the backend accepts the task.
+            setCreatedTask(newTask);
+            setStarted(true);
+        } catch (err) {
+            setError(err.message || "Unable to submit task.");
+        } finally {
+            setSubmitting(false);
+        }
+    }
 
     return (
         <div
@@ -250,8 +277,6 @@ export default function HandOver({ onStartTask }) {
                 fontFamily: "Geist, Inter, system-ui, sans-serif",
             }}
         >
-            {/* Sidebar */}
-
             <aside
                 className="w-44 flex-none whitespace-nowrap flex flex-col gap-1 py-3 px-2 border-r"
                 style={{ borderColor: "#26262B" }}
@@ -266,51 +291,40 @@ export default function HandOver({ onStartTask }) {
                     >
                         <Workflow size={16} />
                     </span>
-
                     <span className="font-semibold tracking-tight">
                         HandOver
                     </span>
                 </div>
 
-                {NAV.map(([Icon, label], i) => (
+                {NAV.map(([Icon, label], index) => (
                     <button
                         key={label}
-                        disabled={i > 0}
+                        disabled={index > 0}
                         title={
-                            i > 0
+                            index > 0
                                 ? `${label} (coming soon)`
                                 : label
                         }
                         className="flex items-center gap-2.5 px-2.5 py-2 rounded-md text-sm"
                         style={
-                            i === 0
+                            index === 0
                                 ? {
-                                      background:
-                                          "rgba(255,121,26,0.1)",
-                                      boxShadow:
-                                          "inset 2px 0 #FF791A",
+                                      background: "rgba(255,121,26,0.1)",
+                                      boxShadow: "inset 2px 0 #FF791A",
                                   }
                                 : { color: "#8B8B93" }
                         }
                     >
                         <Icon
                             size={16}
-                            color={
-                                i === 0
-                                    ? "#FF791A"
-                                    : "currentColor"
-                            }
+                            color={index === 0 ? "#FF791A" : "currentColor"}
                         />
                         <span>{label}</span>
                     </button>
                 ))}
             </aside>
 
-            {/* Main content */}
-
             <main className="flex-1 min-w-0">
-                {/* Header */}
-
                 <header
                     className="border-b px-5 py-3 flex flex-wrap items-center justify-between gap-3"
                     style={{ borderColor: "#26262B" }}
@@ -321,12 +335,9 @@ export default function HandOver({ onStartTask }) {
                     >
                         <span
                             className={`w-2 h-2 rounded-full ${
-                                connected
-                                    ? "bg-green-500"
-                                    : "bg-gray-600"
+                                connected ? "bg-green-500" : "bg-gray-600"
                             }`}
                         />
-
                         {loading
                             ? "Checking GitHub connection..."
                             : connected
@@ -353,7 +364,6 @@ export default function HandOver({ onStartTask }) {
                                 className="animate-spin"
                             />
                         )}
-
                         {connected
                             ? disconnecting
                                 ? "Disconnecting..."
@@ -367,10 +377,8 @@ export default function HandOver({ onStartTask }) {
                         What should HandOver work on?
                     </h1>
 
-                    {/* Progress steps */}
-
                     <ol className="flex flex-wrap gap-x-5 gap-y-2 mt-3 mb-6 text-xs">
-                        {steps.map(([label, done], i) => (
+                        {steps.map(([label, done], index) => (
                             <li
                                 key={label}
                                 className="flex items-center gap-1.5"
@@ -384,17 +392,14 @@ export default function HandOver({ onStartTask }) {
                                         style={{ color: "#FF791A" }}
                                     />
                                 ) : (
-                                    <span>{i + 1}.</span>
+                                    <span>{index + 1}.</span>
                                 )}
-
                                 {label}
                             </li>
                         ))}
                     </ol>
 
                     <div className="flex flex-wrap items-start gap-4">
-                        {/* Repository list */}
-
                         <section
                             className="border rounded-xl overflow-hidden min-w-0"
                             style={{
@@ -419,11 +424,10 @@ export default function HandOver({ onStartTask }) {
                                         size={14}
                                         style={{ color: "#8B8B93" }}
                                     />
-
                                     <input
                                         value={query}
-                                        onChange={(e) =>
-                                            setQuery(e.target.value)
+                                        onChange={(event) =>
+                                            setQuery(event.target.value)
                                         }
                                         disabled={!connected}
                                         placeholder="Search repositories"
@@ -436,13 +440,15 @@ export default function HandOver({ onStartTask }) {
                             <div className="overflow-y-auto max-h-96">
                                 {!connected ? (
                                     <div className="p-8 text-center">
-                                        <p className="text-sm my-3" style={{ color: "#8B8B93" }}>
+                                        <p
+                                            className="text-sm my-3"
+                                            style={{ color: "#8B8B93" }}
+                                        >
                                             Connect GitHub to see your repositories.
                                         </p>
-
                                         <button
                                             onClick={connectGitHubOAuth}
-                                            className="hover:opacity-90 rounded-md px-3 py-1.5 text-sm font-medium"
+                                            className="rounded-md px-3 py-1.5 text-sm font-medium"
                                             style={{
                                                 background: "#FF791A",
                                                 color: "#140A02",
@@ -472,17 +478,15 @@ export default function HandOver({ onStartTask }) {
                                             : "No repositories found in your GitHub account."}
                                     </p>
                                 ) : (
-                                    filtered.map((r) => (
+                                    filtered.map((repo) => (
                                         <button
-                                            key={r.id}
-                                            onClick={() => selectRepo(r)}
-                                            aria-pressed={
-                                                selected?.id === r.id
-                                            }
+                                            key={repo.id}
+                                            onClick={() => selectRepo(repo)}
+                                            aria-pressed={selected?.id === repo.id}
                                             className="border-b w-full text-left px-4 py-3 hover:bg-white hover:bg-opacity-5"
                                             style={{
                                                 borderColor: "#26262B",
-                                                ...(selected?.id === r.id && {
+                                                ...(selected?.id === repo.id && {
                                                     background:
                                                         "rgba(255,121,26,0.1)",
                                                     boxShadow:
@@ -491,50 +495,35 @@ export default function HandOver({ onStartTask }) {
                                             }}
                                         >
                                             <div className="flex items-center gap-2 text-sm">
-                                                {r.private ? (
+                                                {repo.private ? (
                                                     <Lock
                                                         size={13}
-                                                        style={{
-                                                            color: "#8B8B93",
-                                                        }}
+                                                        style={{ color: "#8B8B93" }}
                                                     />
                                                 ) : (
                                                     <Globe
                                                         size={13}
-                                                        style={{
-                                                            color: "#8B8B93",
-                                                        }}
+                                                        style={{ color: "#8B8B93" }}
                                                     />
                                                 )}
-
                                                 <span className="truncate">
-                                                    <span
-                                                        style={{
-                                                            color: "#8B8B93",
-                                                        }}
-                                                    >
-                                                        {r.owner.login}/
+                                                    <span style={{ color: "#8B8B93" }}>
+                                                        {repo.owner.login}/
                                                     </span>
-                                                    {r.name}
+                                                    {repo.name}
                                                 </span>
                                             </div>
-
                                             <p
                                                 className="text-xs truncate mt-1"
-                                                style={{
-                                                    color: "#8B8B93",
-                                                }}
+                                                style={{ color: "#8B8B93" }}
                                             >
-                                                {r.description ||
-                                                    "No description"}
+                                                {repo.description || "No description"}
                                             </p>
                                         </button>
                                     ))
                                 )}
                             </div>
                         </section>
-
-                        {/* Repository details and task */}
 
                         <section
                             className="border rounded-xl p-5 min-w-0 space-y-5"
@@ -551,49 +540,27 @@ export default function HandOver({ onStartTask }) {
                                 >
                                     <dl className="grid grid-cols-2 gap-3 text-sm">
                                         {[
-                                            [
-                                                "Owner",
-                                                selected.owner.login,
-                                            ],
+                                            ["Owner", selected.owner.login],
                                             ["Name", selected.name],
-                                            [
-                                                "Language",
-                                                selected.language ||
-                                                    "Not detected",
-                                            ],
-                                            [
-                                                "Visibility",
-                                                selected.private
-                                                    ? "Private"
-                                                    : "Public",
-                                            ],
-                                        ].map(([k, v]) => (
-                                            <div
-                                                key={k}
-                                                className="min-w-0"
-                                            >
+                                            ["Language", selected.language || "Not detected"],
+                                            ["Visibility", selected.private ? "Private" : "Public"],
+                                        ].map(([key, value]) => (
+                                            <div key={key} className="min-w-0">
                                                 <dt
                                                     className="text-xs"
-                                                    style={{
-                                                        color: "#8B8B93",
-                                                    }}
+                                                    style={{ color: "#8B8B93" }}
                                                 >
-                                                    {k}
+                                                    {key}
                                                 </dt>
-
-                                                <dd className="truncate">
-                                                    {v}
-                                                </dd>
+                                                <dd className="truncate">{value}</dd>
                                             </div>
                                         ))}
                                     </dl>
-
                                     <p
                                         className="text-sm mt-3"
                                         style={{ color: "#8B8B93" }}
                                     >
-                                        {selected.description ||
-                                            "No description"}
+                                        {selected.description || "No description"}
                                     </p>
                                 </div>
                             ) : (
@@ -605,8 +572,6 @@ export default function HandOver({ onStartTask }) {
                                 </p>
                             )}
 
-                            {/* Branch selector */}
-
                             <label className="block text-sm">
                                 <span className="flex items-center gap-1.5 mb-1.5">
                                     <GitBranch
@@ -615,7 +580,6 @@ export default function HandOver({ onStartTask }) {
                                     />
                                     Branch
                                 </span>
-
                                 <select
                                     value={branch}
                                     disabled={
@@ -623,11 +587,12 @@ export default function HandOver({ onStartTask }) {
                                         branchesLoading ||
                                         !branches.length
                                     }
-                                    onChange={(e) => {
-                                        setBranch(e.target.value);
+                                    onChange={(event) => {
+                                        setBranch(event.target.value);
                                         setStarted(false);
+                                        setCreatedTask(null);
                                     }}
-                                    className="border focus:ring-1 focus:ring-orange-500 w-full rounded-md px-2.5 py-2"
+                                    className="border w-full rounded-md px-2.5 py-2"
                                     style={{
                                         background: "#0F0F11",
                                         borderColor: "#26262B",
@@ -643,41 +608,41 @@ export default function HandOver({ onStartTask }) {
                                                   : "Select a repository first"}
                                         </option>
                                     )}
-
-                                    {branches.map((b) => (
-                                        <option key={b} value={b}>
-                                            {b}
+                                    {branches.map((item) => (
+                                        <option key={item} value={item}>
+                                            {item}
                                         </option>
                                     ))}
                                 </select>
                             </label>
 
-                            {/* Task description */}
-
                             <label className="block text-sm">
                                 <span className="block mb-1.5">
                                     Task description
                                 </span>
-
                                 <textarea
                                     value={task}
                                     rows={8}
-                                    disabled={!branch}
-                                    onChange={(e) => {
-                                        setTask(e.target.value);
+                                    disabled={!branch || submitting}
+                                    onChange={(event) => {
+                                        setTask(event.target.value);
                                         setStarted(false);
+                                        setCreatedTask(null);
                                     }}
-                                    onKeyDown={(e) =>
-                                        (e.metaKey || e.ctrlKey) &&
-                                        e.key === "Enter" &&
-                                        start()
-                                    }
+                                    onKeyDown={(event) => {
+                                        if (
+                                            (event.metaKey || event.ctrlKey) &&
+                                            event.key === "Enter"
+                                        ) {
+                                            start();
+                                        }
+                                    }}
                                     placeholder={
                                         branch
                                             ? "Fix the flaky checkout test, find the root cause, and add a regression test."
                                             : "Choose a repository and branch first."
                                     }
-                                    className="border focus:ring-1 focus:ring-orange-500 w-full rounded-md p-3 leading-relaxed resize-y"
+                                    className="border w-full rounded-md p-3 leading-relaxed resize-y"
                                     style={{
                                         background: "#0F0F11",
                                         borderColor: "#26262B",
@@ -685,8 +650,6 @@ export default function HandOver({ onStartTask }) {
                                     }}
                                 />
                             </label>
-
-                            {/* Error message */}
 
                             {error && (
                                 <p
@@ -697,7 +660,12 @@ export default function HandOver({ onStartTask }) {
                                 </p>
                             )}
 
-                            {/* Start task */}
+                            {createdTask && (
+                                <p className="text-sm text-green-400">
+                                    Task #{createdTask.id} successfully submitted.
+                                    HandOver is processing it in the backend.
+                                </p>
+                            )}
 
                             <div className="flex items-center justify-between gap-3">
                                 <span
@@ -705,9 +673,11 @@ export default function HandOver({ onStartTask }) {
                                     style={{ color: "#8B8B93" }}
                                     role="status"
                                 >
-                                    {started
-                                        ? `Task submitted on ${branch}.`
-                                        : "⌘/Ctrl + Enter to start"}
+                                    {submitting
+                                        ? "Submitting task..."
+                                        : started
+                                          ? `Task submitted on ${branch}.`
+                                          : "⌘/Ctrl + Enter to start"}
                                 </span>
 
                                 <button
@@ -719,14 +689,22 @@ export default function HandOver({ onStartTask }) {
                                         color: "#140A02",
                                     }}
                                 >
-                                    {started ? (
+                                    {submitting ? (
                                         <>
-                                            Task started{" "}
+                                            Submitting
+                                            <Loader2
+                                                size={15}
+                                                className="animate-spin"
+                                            />
+                                        </>
+                                    ) : started ? (
+                                        <>
+                                            Task submitted
                                             <Check size={15} />
                                         </>
                                     ) : (
                                         <>
-                                            Start Task{" "}
+                                            Start Task
                                             <ArrowRight size={15} />
                                         </>
                                     )}
