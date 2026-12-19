@@ -17,6 +17,7 @@ class AgentState(TypedDict):
     plan: NotRequired[str]
     code_changes: NotRequired[str]
     changed_files: NotRequired[list[str]]
+    dependency_installation_results: NotRequired[list[dict[str, Any]]]
 
     # Code review
     review_feedback: NotRequired[str]
@@ -35,6 +36,7 @@ class AgentState(TypedDict):
     # Application
     application_status: NotRequired[str]
     application_url: NotRequired[str]
+    application_results: NotRequired[list[dict[str, Any]]]
 
     # Browser
     browser_status: NotRequired[str]

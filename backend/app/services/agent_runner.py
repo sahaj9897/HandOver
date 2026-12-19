@@ -1,4 +1,8 @@
+
+import time
 from datetime import datetime, timezone
+
+from sqlalchemy.exc import SQLAlchemyError
 
 from app.db.database import SessionLocal
 from app.models.task import Task
@@ -9,21 +13,89 @@ from app.sandbox.manager import SandboxManager
 from app.agents.graph import build_graph
 
 
-def run_agent_task(task_id: int, run_id: int):
-    db = SessionLocal()
+# --------------------------------------------------
+# DATABASE HELPER
+# --------------------------------------------------
 
-    try:
-        task = db.query(Task).filter(Task.id == task_id).first()
-        run = db.query(AgentRun).filter(AgentRun.id == run_id).first()
+def execute_db_operation(operation, retries=3):
+    """
+    Execute a database operation using a fresh session.
+    Retry temporary database failures.
+    """
+
+    last_error = None
+
+    for attempt in range(retries):
+
+        db = SessionLocal()
+
+        try:
+            result = operation(db)
+            db.commit()
+            return result
+
+        except SQLAlchemyError as exc:
+            db.rollback()
+            last_error = exc
+
+            if attempt < retries - 1:
+                wait_time = 2 ** attempt
+                print(
+                    f"Database operation failed. "
+                    f"Retrying in {wait_time} seconds..."
+                )
+                time.sleep(wait_time)
+
+        except Exception:
+            db.rollback()
+            raise
+
+        finally:
+            db.close()
+
+    raise RuntimeError(
+        f"Database operation failed after {retries} attempts: "
+        f"{last_error}"
+    )
+
+
+# --------------------------------------------------
+# START WORKFLOW
+# --------------------------------------------------
+
+def mark_workflow_started(task_id, run_id):
+
+    def operation(db):
+
+        task = db.query(Task).filter(
+            Task.id == task_id
+        ).first()
+
+        run = db.query(AgentRun).filter(
+            AgentRun.id == run_id
+        ).first()
 
         if not task or not run:
-            return
+            raise ValueError("Task or AgentRun not found.")
+
+        if not task.project:
+            raise ValueError("Project not found for task.")
 
         project = task.project
 
+        # Copy all required values before session closes.
+        task_description = task.description or task.title
+        repository_url = project.repository_url
+        default_branch = project.default_branch
+        run_input = dict(run.input_data or {})
+
+        selected_branch = (
+            run_input.get("repository_branch")
+            or default_branch
+        )
+
         task.status = "running"
         run.status = "running"
-        db.commit()
 
         create_event(
             db,
@@ -35,58 +107,74 @@ def run_agent_task(task_id: int, run_id: int):
             ),
         )
 
-        # Get the branch selected on the frontend.
-        run_input = run.input_data or {}
-
-        selected_branch = (
-            run_input.get("repository_branch")
-            or project.default_branch
-        )
-
-        # Initial state passed into LangGraph.
-        initial_state = {
-            "task": task.description or task.title,
-            "repository_url": project.repository_url,
+        return {
+            "task": task_description,
+            "repository_url": repository_url,
             "repository_branch": selected_branch,
             "retry_count": 0,
             "max_retries": 2,
         }
 
-        graph = build_graph()
-        result = graph.invoke(initial_state)
+    return execute_db_operation(operation)
 
-        workspace_failed = result.get("workspace_status") != "ready"
-        execution_failed = result.get("execution_status") == "failed"
-        tests_failed = result.get("tests_passed") is False
-        approval_failed = result.get("is_approved") is False
 
-        task_failed = (
-            workspace_failed
-            or execution_failed
-            or tests_failed
-            or approval_failed
+# --------------------------------------------------
+# SAVE WORKFLOW RESULT
+# --------------------------------------------------
+
+def save_workflow_result(task_id, run_id, result):
+
+    workspace_failed = (
+        result.get("workspace_status") != "ready"
+    )
+
+    execution_failed = (
+        result.get("execution_status") == "failed"
+    )
+
+    tests_failed = (
+        result.get("tests_passed") is False
+    )
+
+    approval_failed = (
+        result.get("is_approved") is False
+    )
+
+    task_failed = (
+        workspace_failed
+        or execution_failed
+        or tests_failed
+        or approval_failed
+    )
+
+    output_data = dict(result)
+
+    def operation(db):
+
+        task = db.query(Task).filter(
+            Task.id == task_id
+        ).first()
+
+        run = db.query(AgentRun).filter(
+            AgentRun.id == run_id
+        ).first()
+
+        if not task or not run:
+            raise ValueError("Task or AgentRun not found.")
+
+        run.status = (
+            "failed" if task_failed else "completed"
         )
 
-        output_data = dict(result)
-
-        run.status = "failed" if task_failed else "completed"
         run.output_data = output_data
         run.completed_at = datetime.now(timezone.utc)
 
-        task.status = "failed" if task_failed else "completed"
-
-        db.commit()
-
-        # Clean up the Docker sandbox after workflow completion.
-        sandbox_id = result.get("sandbox_id")
-
-        if sandbox_id:
-            try:
-                SandboxManager().terminate_sandbox(sandbox_id)
-            except Exception as exc:
-                print(f"Sandbox cleanup warning: {exc}")
+        task.status = (
+            "failed" if task_failed else "completed"
+        )
 
         if task_failed:
+
             create_event(
                 db,
                 EventCreate(
@@ -97,59 +185,179 @@ def run_agent_task(task_id: int, run_id: int):
                         "steps failed."
                     ),
                     event_data={
-                        "workspace_status": result.get("workspace_status"),
-                        "execution_status": result.get("execution_status"),
-                        "tests_passed": result.get("tests_passed"),
-                        "is_approved": result.get("is_approved"),
+                        "workspace_status": result.get(
+                            "workspace_status"
+                        ),
+                        "execution_status": result.get(
+                            "execution_status"
+                        ),
+                        "tests_passed": result.get(
+                            "tests_passed"
+                        ),
+                        "is_approved": result.get(
+                            "is_approved"
+                        ),
                     },
                 ),
             )
+
         else:
+
             create_event(
                 db,
                 EventCreate(
                     agent_run_id=run.id,
                     event_type="workflow_completed",
-                    description="Agent workflow completed successfully.",
+                    description=(
+                        "Agent workflow completed successfully."
+                    ),
                     event_data={},
                 ),
             )
 
-    except Exception as exc:
-        db.rollback()
+        return {
+            "task_failed": task_failed,
+            "sandbox_id": result.get("sandbox_id"),
+        }
 
-        run = (
-            db.query(AgentRun)
-            .filter(AgentRun.id == run_id)
-            .first()
-        )
+    return execute_db_operation(operation)
 
-        task = (
-            db.query(Task)
-            .filter(Task.id == task_id)
-            .first()
-        )
+
+# --------------------------------------------------
+# MARK WORKFLOW FAILED
+# --------------------------------------------------
+
+def mark_workflow_failed(task_id, run_id, error):
+
+    def operation(db):
+
+        run = db.query(AgentRun).filter(
+            AgentRun.id == run_id
+        ).first()
+
+        task = db.query(Task).filter(
+            Task.id == task_id
+        ).first()
 
         if run:
+
             run.status = "failed"
-            run.output_data = {"error": str(exc)}
+            run.output_data = {
+                "error": str(error)
+            }
             run.completed_at = datetime.now(timezone.utc)
 
-        if task:
-            task.status = "failed"
-
-        db.commit()
-
-        if run:
             create_event(
                 db,
                 EventCreate(
                     agent_run_id=run.id,
                     event_type="workflow_failed",
-                    description=f"Agent workflow failed: {str(exc)}",
-                    event_data={"error": str(exc)},
+                    description=(
+                        f"Agent workflow failed: {str(error)}"
+                    ),
+                    event_data={
+                        "error": str(error)
+                    },
                 ),
             )
 
+        if task:
+            task.status = "failed"
+
+    try:
+        execute_db_operation(operation)
+
+    except Exception as db_error:
+        print(
+            "CRITICAL: Could not save workflow failure "
+            f"to database: {db_error}"
+        )
+
+
+# --------------------------------------------------
+# SANDBOX CLEANUP
+# --------------------------------------------------
+
+def cleanup_sandbox(sandbox_id):
+
+    if not sandbox_id:
+        return
+
+    try:
+
+        SandboxManager().terminate_sandbox(sandbox_id)
+
+        print(
+            f"Sandbox {sandbox_id} terminated successfully."
+        )
+
+    except Exception as exc:
+
+        print(
+            f"Sandbox cleanup warning: {exc}"
+        )
+
+
+# --------------------------------------------------
+# MAIN BACKGROUND RUNNER
+# --------------------------------------------------
+
+def run_agent_task(task_id: int, run_id: int):
+
+    sandbox_id = None
+
+    try:
+
+        # ------------------------------------------
+        # STEP 1: Read task data and close DB session
+        # ------------------------------------------
+
+        initial_state = mark_workflow_started(
+            task_id,
+            run_id,
+        )
+
+        # ------------------------------------------
+        # STEP 2: Execute LangGraph WITHOUT DB session
+        # ------------------------------------------
+
+        graph = build_graph()
+
+        result = graph.invoke(initial_state)
+
+        sandbox_id = result.get("sandbox_id")
+
+        # ------------------------------------------
+        # STEP 3: Save result using a fresh DB session
+        # ------------------------------------------
+
+        save_workflow_result(
+            task_id,
+            run_id,
+            result,
+        )
+
+        print(
+            f"Workflow for task {task_id} finished. "
+            f"Status: {result.get('final_response', 'Finished')}"
+        )
+
+    except Exception as exc:
+
+        print(
+            f"Workflow error for task {task_id}: {exc}"
+        )
+
+        mark_workflow_failed(
+            task_id,
+            run_id,
+            exc,
+        )
+
     finally:
-        db.close()
+
+        # ------------------------------------------
+        # STEP 4: Clean up Docker sandbox
+        # ------------------------------------------
+
+        cleanup_sandbox(sandbox_id)

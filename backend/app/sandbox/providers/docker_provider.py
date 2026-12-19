@@ -585,11 +585,10 @@ class DockerProvider(SandboxProvider):
     # --------------------------------------------------
 
 
-    
     def terminate(self, sandbox_id: str) -> None:
         safe_id = re.sub(r"[^a-zA-Z0-9_.-]", "-", sandbox_id)
 
-        # 1. Close all persistent shells.
+        # 1. Close persistent shells tracked by this provider.
         with self.lock:
             shell_ids = list(
                 self.shells.get(sandbox_id, {}).keys()
@@ -601,28 +600,40 @@ class DockerProvider(SandboxProvider):
             except Exception as exc:
                 print(f"Shell cleanup warning: {exc}")
 
-        # 2. Remove the task container.
+        # 2. Find the task container.
+        # It may not exist in this provider's in-memory dictionary
+        # if cleanup is running from a newly created SandboxManager.
         with self.lock:
             container = self.sandboxes.pop(sandbox_id, None)
             self.shells.pop(sandbox_id, None)
 
+        if container is None:
+            container_name = f"handover-task-{safe_id}"
+            try:
+                container = self.client.containers.get(container_name)
+            except NotFound:
+                container = None
+
+        # 3. Stop and remove the task container.
         if container is not None:
             try:
                 container.remove(force=True, v=True)
+                print(f"Task container removed: handover-task-{safe_id}")
             except NotFound:
                 pass
             except Exception as exc:
                 print(f"Task container cleanup warning: {exc}")
 
-        # 3. Remove any remaining endpoints from this
-        # task-specific network, then remove the network.
+        # 4. Remove the task-specific network.
         network_name = f"handover-network-{safe_id}"
 
         try:
             network = self.client.networks.get(network_name)
             network.reload()
 
-            for endpoint in list(network.attrs.get("Containers", {}).keys()):
+            for endpoint in list(
+                network.attrs.get("Containers", {}).keys()
+            ):
                 try:
                     network.disconnect(endpoint, force=True)
                 except NotFound:
@@ -640,15 +651,15 @@ class DockerProvider(SandboxProvider):
         except Exception as exc:
             print(f"Network cleanup warning: {exc}")
 
-        # 4. Remove the workspace volume last.
+        # 5. Remove the workspace volume after container removal.
         try:
             volume = self.client.volumes.get(
                 f"handover-workspace-{safe_id}"
             )
             volume.remove(force=True)
+            print(f"Workspace volume removed: handover-workspace-{safe_id}")
 
         except NotFound:
             pass
         except Exception as exc:
             print(f"Volume cleanup warning: {exc}")
-
