@@ -6,6 +6,7 @@ import random
 import time
 
 from pathlib import PurePosixPath
+from app.sandbox.patch_executor import apply_changes_to_workspace
 from langchain.chat_models import init_chat_model
 from app.sandbox.verifier import check_syntax, run_tests
 
@@ -542,7 +543,29 @@ Do not generate code.
 # CODER AGENT
 # --------------------------------------------------
 
+# --------------------------------------------------
+# CODER AGENT
+# --------------------------------------------------
+
 def coder_node(state: AgentState):
+
+    manager = get_sandbox_manager()
+    sandbox_id = state.get("sandbox_id")
+
+    if not sandbox_id:
+        raise RuntimeError(
+            "Coder cannot run without a prepared sandbox."
+        )
+
+    # IMPORTANT:
+    # Refresh repository context on every attempt.
+    # This ensures retries use the latest workspace files,
+    # including changes made during the previous attempt.
+
+    current_repository_context = build_repository_context(
+        manager,
+        sandbox_id,
+    )
 
     llm = get_llm()
 
@@ -554,30 +577,33 @@ def coder_node(state: AgentState):
 ORIGINAL TASK:
 {state["task"][:1000]}
 
-REPOSITORY CONTEXT:
-{state.get("repository_context", "")[:3000]}
+CURRENT REPOSITORY CONTEXT:
+{current_repository_context[:5000]}
 
 IMPLEMENTATION PLAN:
-{state.get("plan", "")[:1500]}
+{state.get("plan", "")[:2000]}
 
 PREVIOUS IMPLEMENTATION:
 {state.get("code_changes", "")[:3500]}
 
 REVIEW AND DEBUG FEEDBACK:
-{state.get("review_feedback", "")[:1200]}
+{state.get("review_feedback", "")[:2000]}
 
 PREVIOUS EXECUTION RESULTS:
-{state.get("test_results", "")[:1200]}
+{state.get("test_results", "")[:2000]}
 
-Generate the complete corrected implementation.
+Generate the required file operations.
 
-Return only this JSON structure:
-{{"files":[{{"path":"relative/path","content":"complete file content"}}]}}
+For existing files, use exact old_text/new_text patches.
+For new files, use create operations.
+
+Return only valid JSON.
 """
         ),
     ])
 
     return {
+        "repository_context": current_repository_context,
         "code_changes": response_text(response),
         "review_feedback": "",
         "is_approved": False,
@@ -632,9 +658,18 @@ Review the implementation.
 # --------------------------------------------------
 
 def parse_code_changes(raw_code: str):
+    """
+    Parse structured file operations returned by the Coder.
+
+    Detailed path and patch validation is handled by patch_applier.py.
+    """
+
+    if not isinstance(raw_code, str):
+        raise ValueError("Coder output must be a string.")
 
     raw_code = raw_code.strip()
 
+    # Remove optional Markdown JSON fences.
     if raw_code.startswith("```"):
 
         lines = raw_code.splitlines()
@@ -653,66 +688,51 @@ def parse_code_changes(raw_code: str):
             "Coder did not return valid JSON."
         )
 
-    data = json.loads(raw_code[start:end + 1])
+    try:
+        data = json.loads(raw_code[start:end + 1])
+
+    except json.JSONDecodeError as exc:
+        raise ValueError(
+            f"Coder returned malformed JSON: {exc}"
+        ) from exc
+
+    if not isinstance(data, dict):
+        raise ValueError(
+            "Coder output must be a JSON object."
+        )
 
     files = data.get("files")
 
     if not isinstance(files, list) or not files:
-        raise ValueError("Coder returned no files.")
+        raise ValueError(
+            'Coder returned no files in the "files" list.'
+        )
 
     if len(files) > 30:
         raise ValueError(
             "Too many files in one implementation."
         )
 
-    validated_files = []
-
     for file in files:
 
         if not isinstance(file, dict):
-            raise ValueError("Invalid file entry.")
-
-        path = file.get("path")
-        content = file.get("content")
-
-        if not isinstance(path, str):
             raise ValueError(
-                "Each file needs a string path."
+                "Each file operation must be an object."
             )
 
-        if not isinstance(content, str):
+        if not isinstance(file.get("path"), str):
             raise ValueError(
-                "Each file needs string content."
+                "Each file operation needs a string path."
             )
 
-        path = path.strip().replace("\\", "/")
+        operation = file.get("operation")
 
-        if not path:
-            raise ValueError("Empty file path.")
-
-        parsed_path = PurePosixPath(path)
-
-        if (
-            parsed_path.is_absolute()
-            or ".." in parsed_path.parts
-            or not parsed_path.parts
-        ):
+        if operation not in {"create", "patch"}:
             raise ValueError(
-                f"Unsafe file path: {path}"
+                f"Unsupported file operation: {operation!r}"
             )
 
-        if len(content) > 200_000:
-            raise ValueError(
-                f"File too large: {path}"
-            )
-
-        validated_files.append({
-            "path": path,
-            "content": content,
-        })
-
-    return validated_files
-
+    return data
 
 # --------------------------------------------------
 # BROWSER CHECK
@@ -775,12 +795,10 @@ def run_browser_check(manager, sandbox_id, browser_url):
         "browser_page_errors": page_errors or [],
     }
 
-
+ 
 # --------------------------------------------------
 # DOCKER EXECUTOR NODE
 # --------------------------------------------------
-
-
 
 def executor_node(state: AgentState):
 
@@ -796,24 +814,49 @@ def executor_node(state: AgentState):
     baseline_tests = state.get("baseline_tests")
 
     try:
+
         if not sandbox_id:
             raise RuntimeError(
                 "Executor received no prepared sandbox."
             )
 
         if state.get("workspace_status") != "ready":
-            raise RuntimeError("Workspace is not ready.")
+            raise RuntimeError(
+                "Workspace is not ready."
+            )
 
-        # Parse and apply generated code changes.
-        files = parse_code_changes(state["code_changes"])
-        # First attempt only: run the tests BEFORE any change, so tests
-        # that were already failing are not blamed on the Coder.
+        # --------------------------------------------------
+        # 1. PARSE STRUCTURED FILE OPERATIONS
+        # --------------------------------------------------
+
+        patch_document = parse_code_changes(
+            state["code_changes"]
+        )
+
+        # --------------------------------------------------
+        # 2. BASELINE TESTS
+        # --------------------------------------------------
+
+        # Run before the first modification only.
+        # This helps distinguish pre-existing failures
+        # from failures introduced by our implementation.
+
         if baseline_tests is None:
 
-            original_files = scan_repository(manager, sandbox_id)
-            original_project = detect_project(original_files)
+            original_files = scan_repository(
+                manager,
+                sandbox_id,
+            )
 
-            install_dependencies(manager, sandbox_id, original_project)
+            original_project = detect_project(
+                original_files
+            )
+
+            install_dependencies(
+                manager,
+                sandbox_id,
+                original_project,
+            )
 
             baseline_tests = run_tests(
                 manager,
@@ -822,32 +865,54 @@ def executor_node(state: AgentState):
                 original_files,
             )
 
-        for file in files:
-            manager.write_file(
-                sandbox_id,
-                file["path"],
-                file["content"],
-            )
+        # --------------------------------------------------
+        # 3. APPLY DETERMINISTIC PATCHES
+        # --------------------------------------------------
+
+        applied_changes = apply_changes_to_workspace(
+            manager=manager,
+            sandbox_id=sandbox_id,
+            document=patch_document,
+        )
 
         changed_files = [
-            file["path"] for file in files
+            item["path"]
+            for item in applied_changes
         ]
-        syntax_errors = check_syntax(manager, sandbox_id, changed_files)
+
+        # --------------------------------------------------
+        # 4. SYNTAX VERIFICATION
+        # --------------------------------------------------
+
+        syntax_errors = check_syntax(
+            manager,
+            sandbox_id,
+            changed_files,
+        )
 
         if syntax_errors:
             raise RuntimeError(
-                "Syntax verification failed:\n" + syntax_errors
+                "Syntax verification failed:\n"
+                + syntax_errors
             )
 
-        # Detect repository applications.
+        # --------------------------------------------------
+        # 5. DETECT PROJECT
+        # --------------------------------------------------
+
         project_files = scan_repository(
             manager,
             sandbox_id,
         )
 
-        project_info = detect_project(project_files)
+        project_info = detect_project(
+            project_files
+        )
 
-        # Install dependencies.
+        # --------------------------------------------------
+        # 6. INSTALL DEPENDENCIES
+        # --------------------------------------------------
+
         setup_result = install_dependencies(
             manager,
             sandbox_id,
@@ -855,10 +920,16 @@ def executor_node(state: AgentState):
         )
 
         if setup_result["status"] == "failed":
+
             failure_details = []
 
-            for app in setup_result.get("applications", []):
+            for app in setup_result.get(
+                "applications",
+                [],
+            ):
+
                 if app["status"] == "failed":
+
                     failure_details.append(
                         f"Directory: {app.get('directory', '.')}\n"
                         f"Command: {app.get('command')}\n"
@@ -875,7 +946,10 @@ def executor_node(state: AgentState):
                 )
             )
 
-        # Run the repository's own tests.
+        # --------------------------------------------------
+        # 7. RUN REPOSITORY TESTS
+        # --------------------------------------------------
+
         repository_tests = run_tests(
             manager,
             sandbox_id,
@@ -884,23 +958,30 @@ def executor_node(state: AgentState):
         )
 
         execution_output = "\n".join(
-            f"[tests in {directory}] exit code {result['exit_code']}\n"
+            f"[tests in {directory}] "
+            f"exit code {result['exit_code']}\n"
             f"{result['output']}"
             for directory, result in repository_tests.items()
         )
 
+        # --------------------------------------------------
+        # 8. START APPLICATIONS
+        # --------------------------------------------------
+
         runner = ApplicationRunner(manager)
 
-        # The old server must not keep the port during a retry.
+        # Stop previous servers before retrying.
         runner.stop_all(sandbox_id)
 
         application_result = runner.start_multiple(
             sandbox_id=sandbox_id,
             applications=project_info["applications"],
         )
+
         application_results = application_result["applications"]
 
         if application_result["status"] == "failed":
+
             raise RuntimeError(
                 "One or more applications failed to start:\n"
                 + "\n\n".join(
@@ -911,45 +992,66 @@ def executor_node(state: AgentState):
             )
 
         running = [
-            app for app in application_results
+            app
+            for app in application_results
             if app["status"] == "running"
         ]
 
-        # Prefer the frontend application for browser inspection.
+        # Prefer frontend for browser inspection.
         frontend = next(
             (
-                app for app in running
+                app
+                for app in running
                 if any(
                     word in app["directory"].lower()
-                    for word in ("client", "frontend", "web")
+                    for word in (
+                        "client",
+                        "frontend",
+                        "web",
+                    )
                 )
             ),
             running[0] if running else None,
         )
 
-        browser_url = frontend["url"] if frontend else None
+        browser_url = (
+            frontend["url"]
+            if frontend
+            else None
+        )
 
-        # Browser inspection.
+        # --------------------------------------------------
+        # 9. BROWSER VERIFICATION
+        # --------------------------------------------------
+
         browser_results = run_browser_check(
             manager,
             sandbox_id,
             browser_url,
         )
 
+        # --------------------------------------------------
+        # 10. RETURN EXECUTION RESULTS
+        # --------------------------------------------------
+
         return {
             "sandbox_id": sandbox_id,
+
             "workspace_status": "ready",
+
             "repository_status": state.get(
                 "repository_status",
                 "not_provided",
             ),
+
             "changed_files": changed_files,
+
             "project_info": project_info,
 
             "dependency_status": setup_result["status"],
-            "dependency_installation_results": setup_result.get(
-                "applications",
-                [],
+
+            "dependency_installation_results": (
+                setup_result.get("applications", [])
             ),
 
             "application_status": (
@@ -958,18 +1060,18 @@ def executor_node(state: AgentState):
                 else "not_started"
             ),
 
-            "application_url": (
-                browser_url
-                if browser_url
-                else None
-            ),
+            "application_url": browser_url,
 
             "application_results": application_results,
 
             "baseline_tests": baseline_tests,
+
             "repository_tests": repository_tests,
+
             "execution_output": execution_output,
+
             "execution_exit_code": 0,
+
             "execution_status": "completed",
 
             **browser_results,
@@ -979,26 +1081,33 @@ def executor_node(state: AgentState):
 
         return {
             "sandbox_id": sandbox_id,
+
             "execution_output": str(exc),
+
             "execution_exit_code": 1,
+
             "execution_status": "failed",
 
             "dependency_status": setup_result["status"],
-            "dependency_installation_results": setup_result.get(
-                "applications",
-                [],
+
+            "dependency_installation_results": (
+                setup_result.get("applications", [])
             ),
 
             "application_status": "failed",
+
             "application_results": application_results,
 
             "browser_status": "failed",
+
             "browser_console_errors": [],
+
             "browser_page_errors": [],
+
             "baseline_tests": baseline_tests,
+
             "repository_tests": {},
         }
-
 
 # --------------------------------------------------
 # TESTER AGENT

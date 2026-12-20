@@ -39,7 +39,8 @@ def detect_project(files: list[str]) -> dict[str, Any]:
         else:
             lockfile = None
 
-        framework = "node"
+        # Detect the build tool independently from the framework.
+        build_tool = None
 
         if any(
             exists_in_directory(name)
@@ -50,14 +51,30 @@ def detect_project(files: list[str]) -> dict[str, Any]:
                 "vite.config.mts",
             )
         ):
-            framework = "vite"
+            build_tool = "vite"
+
+        # Infer React from conventional React application entry files.
+        is_react = any(
+            exists_in_directory(name)
+            for name in (
+                "src/App.jsx",
+                "src/App.tsx",
+                "src/App.js",
+                "src/App.ts",
+                "App.jsx",
+                "App.tsx",
+            )
+        )
+
+        framework = "react" if is_react else "node"
 
         node_applications.append({
             "type": "node",
-            "framework": framework,
-            "directory": directory,
+            "framework": "react",
+            "build_tool": "vite",
+            "directory": ".",
             "package_manager": "npm",
-            "lockfile": lockfile,
+            "lockfile": None
         })
 
     # Find Python applications using their existing root-level conventions.

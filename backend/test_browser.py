@@ -16,83 +16,68 @@ def test_browser_automation():
         container_id = sandbox.create(sandbox_id)
         print("Task container:", container_id)
 
-        # 2. Start a web server inside the task container.
+        # 2. Create a simple test webpage.
+        html = """
+        <!DOCTYPE html>
+        <html>
+        <head>
+            <title>HandOver Browser Test</title>
+        </head>
+        <body>
+            <h1>HandOver Browser Automation</h1>
+            <p id="result">Browser is working.</p>
+        </body>
+        </html>
+        """
+
+        sandbox.write_file(
+            sandbox_id,
+            "index.html",
+            html
+        )
+
+        # 3. Start HTTP server inside task container.
         result = sandbox.execute_command(
             sandbox_id,
             "python -m http.server 8765 --bind 0.0.0.0 "
             ">/tmp/handover-http.log 2>&1 &"
         )
 
-        print("Server startup:", result)
+        assert result["exit_code"] == 0
 
-        # 3. Start the separate browser container.
+        # 4. Start separate browser container.
         browser_id = browser.start_browser(sandbox_id)
         print("Browser container:", browser_id)
 
-        # 4. Execute a Playwright workflow.
-        script = r'''
-from pathlib import Path
-from playwright.sync_api import sync_playwright
-
-url = "http://handover-task-browser-test:8765"
-
-with sync_playwright() as p:
-    browser = p.chromium.launch(
-        headless=True,
-        args=["--no-sandbox"]
-    )
-
-    page = browser.new_page(
-        viewport={"width": 1280, "height": 800}
-    )
-
-    response = page.goto(
-        url,
-        wait_until="domcontentloaded",
-        timeout=20000
-    )
-
-    if response is None:
-        raise RuntimeError("No HTTP response received")
-
-    print("HTTP_STATUS:", response.status)
-    print("PAGE_TITLE:", page.title())
-    print("PAGE_URL:", page.url)
-
-    screenshot_dir = Path(
-        "/workspace/.handover/screenshots"
-    )
-    screenshot_dir.mkdir(parents=True, exist_ok=True)
-
-    screenshot_path = screenshot_dir / "browser-test.png"
-
-    page.screenshot(
-        path=str(screenshot_path),
-        full_page=True
-    )
-
-    print("SCREENSHOT:", screenshot_path)
-
-    browser.close()
-'''
-
-        result = browser.run_script(
+        # 5. Navigate to the task application.
+        navigation = browser.navigate(
             sandbox_id,
-            script,
-            timeout=60
+            "http://handover-task-browser-test:8765"
         )
 
-        print("\nBrowser result:")
-        print(result)
+        print("Navigation:", navigation)
 
-        assert result["exit_code"] == 0, (
-            "Browser workflow failed:\n" + result["output"]
+        assert navigation.get("status", 0) == 200
+
+        # 6. Inspect rendered page.
+        page_data = browser.get_page_content(sandbox_id)
+
+        print("Page data:", page_data)
+
+        assert "HandOver Browser Automation" in page_data.get(
+            "content", ""
         )
 
-        assert "HTTP_STATUS: 200" in result["output"]
-        assert "SCREENSHOT:" in result["output"]
+        # 7. Capture screenshot in shared workspace.
+        screenshot = browser.screenshot(
+            sandbox_id,
+            filename="browser-test.png",
+            full_page=True
+        )
 
-        # 5. Confirm screenshot exists in shared workspace.
+        print("Screenshot:", screenshot)
+
+        # 8. Confirm screenshot exists from task container.
         screenshot_check = sandbox.execute_command(
             sandbox_id,
             "test -f .handover/screenshots/browser-test.png"
@@ -100,10 +85,16 @@ with sync_playwright() as p:
 
         assert screenshot_check["exit_code"] == 0
 
+        # 9. Check browser errors.
+        console_errors = browser.get_console_logs(sandbox_id)
+        page_errors = browser.get_page_errors(sandbox_id)
+
+        assert not console_errors, console_errors
+        assert not page_errors, page_errors
+
         print("\nBROWSER AUTOMATION TEST PASSED!")
 
     finally:
-        # Browser must be removed before its task resources.
         browser.terminate_browser(sandbox_id)
         sandbox.terminate(sandbox_id)
 
