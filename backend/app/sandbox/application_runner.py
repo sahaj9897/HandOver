@@ -4,6 +4,8 @@ import shlex
 import time
 import re
 from pathlib import PurePosixPath
+from app.sandbox.project_detector import detect_node_start_command
+from app.sandbox.verifier import PYTHON
 from typing import Any
 
 
@@ -104,7 +106,7 @@ class ApplicationRunner:
             port = port or 8000
 
             return (
-                f"python manage.py runserver 0.0.0.0:{port}",
+                f"{PYTHON} manage.py runserver 0.0.0.0:{port}",
                 port,
                 framework,
             )
@@ -113,6 +115,16 @@ class ApplicationRunner:
             f"Automatic startup is not configured for: {project_type}"
         )
 
+    def stop_all(self, sandbox_id: str) -> None:
+        """Stop every app started by the previous attempt."""
+        self.manager.execute_command(
+            sandbox_id,
+            "for f in /tmp/handover-app-*.pid; do "
+            '[ -f "$f" ] || continue; pid=$(cat "$f"); '
+            "kill -s TERM -- -$pid 2>/dev/null; sleep 1; "
+            "kill -s KILL -- -$pid 2>/dev/null; "
+            'rm -f "$f"; done; true',
+        )
 
     def start(
         self,
@@ -132,9 +144,15 @@ class ApplicationRunner:
         directory = project_info.get("directory", ".")
 
         # Apply environment variables directly to the application command.
+        safe_id = re.sub(r"[^a-zA-Z0-9_.-]", "-", sandbox_id)
+        hostname = f"handover-task-{safe_id}"
+
+        # Vite blocks unknown hostnames, so allow the container's own name.
         if project_info.get("type") == "node":
             command = (
-                f"HOST=0.0.0.0 PORT={port} {command}"
+                f"HOST=0.0.0.0 PORT={port} "
+                f"__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS={hostname} "
+                f"{command}"
             )
 
         # Change directory before executing the application command.
@@ -152,10 +170,13 @@ class ApplicationRunner:
 
         log_file = f"/tmp/handover-app-{safe_directory}.log"
 
+        pid_file = f"/tmp/handover-app-{safe_directory}.pid"
+
+        # setsid lets stop_all() end npm, sh and node together.
         launch_command = (
-            f"nohup sh -c {safe_command} "
+            f"setsid sh -c {safe_command} "
             f"> {log_file} 2>&1 "
-            "< /dev/null & echo $!"
+            f"< /dev/null & echo $! > {pid_file}"
         )
 
         launch_result = self.manager.execute_command(
@@ -169,15 +190,7 @@ class ApplicationRunner:
                 + launch_result.get("output", "")
             )
 
-        safe_id = re.sub(
-            r"[^a-zA-Z0-9_.-]",
-            "-",
-            sandbox_id,
-        )
-
-        browser_url = (
-            f"http://handover-task-{safe_id}:{port}"
-        )
+        browser_url = f"http://{hostname}:{port}"
 
         deadline = time.monotonic() + timeout
 
@@ -226,34 +239,43 @@ class ApplicationRunner:
 
         results = []
 
-        for index, application in enumerate(applications):
-
-            if application.get("type") != "node":
-                results.append({
-                    "directory": application.get("directory", "."),
-                    "status": "skipped",
-                    "url": None,
-                    "error": "Multi-application startup currently supports Node applications only.",
-                })
-                continue
+        for application in applications:
 
             directory = application.get("directory", ".")
+            package_json = None
+            reason = None
 
-            package_path = str(
-                PurePosixPath(directory) / "package.json"
-            )
+            if application.get("type") == "node":
 
-            package_json = self.manager.read_file(
-                sandbox_id,
-                package_path,
-            )
+                package_json = self.manager.read_file(
+                    sandbox_id,
+                    str(PurePosixPath(directory) / "package.json"),
+                )
 
+                if not detect_node_start_command(package_json):
+                    reason = "No dev or start script (library)."
+
+            elif application.get("framework") != "django":
+                reason = "Automatic startup is not supported."
+
+            # Not startable is normal for libraries. It is not a failure.
+            if reason:
+                results.append({
+                    "directory": directory,
+                    "status": "skipped",
+                    "port": None,
+                    "url": None,
+                    "reason": reason,
+                })
+                continue
             # Vite normally uses 5173. Other Node applications
             # default to 3000. Avoid assigning the same port twice.
             framework = application.get("framework")
 
             if framework == "vite":
                 preferred_port = 5173
+            elif framework == "django":
+                preferred_port = 8000
             else:
                 preferred_port = 3000
 
@@ -288,14 +310,14 @@ class ApplicationRunner:
                     "error": str(exc),
                 })
 
-        overall_status = (
-            "running"
-            if results and all(
-                result["status"] == "running"
-                for result in results
-            )
-            else "failed"
-        )
+        statuses = {result["status"] for result in results}
+
+        if "failed" in statuses:
+            overall_status = "failed"
+        elif "running" in statuses:
+            overall_status = "running"
+        else:
+            overall_status = "not_started"
 
         return {
             "status": overall_status,

@@ -7,6 +7,7 @@ import time
 
 from pathlib import PurePosixPath
 from langchain.chat_models import init_chat_model
+from app.sandbox.verifier import check_syntax, run_tests
 
 from app.core.config import settings
 from app.agents.state import AgentState
@@ -731,6 +732,8 @@ def run_browser_check(manager, sandbox_id, browser_url):
         }
 
     manager.start_browser(sandbox_id)
+    # Fresh page: clears errors recorded during the previous attempt.
+    manager.close_browser(sandbox_id)
 
     navigation = manager.navigate(
         sandbox_id,
@@ -751,7 +754,12 @@ def run_browser_check(manager, sandbox_id, browser_url):
         "agent-run.png",
     )
 
-    console_errors = manager.get_console_logs(sandbox_id)
+    # This message only says that the sandbox uses http, not https.
+    console_errors = [
+        error
+        for error in manager.get_console_logs(sandbox_id)
+        if not error.startswith("The Cross-Origin-Opener-Policy header")
+    ]
     page_errors = manager.get_page_errors(sandbox_id)
 
     return {
@@ -785,6 +793,7 @@ def executor_node(state: AgentState):
     }
 
     application_results = []
+    baseline_tests = state.get("baseline_tests")
 
     try:
         if not sandbox_id:
@@ -797,6 +806,21 @@ def executor_node(state: AgentState):
 
         # Parse and apply generated code changes.
         files = parse_code_changes(state["code_changes"])
+        # First attempt only: run the tests BEFORE any change, so tests
+        # that were already failing are not blamed on the Coder.
+        if baseline_tests is None:
+
+            original_files = scan_repository(manager, sandbox_id)
+            original_project = detect_project(original_files)
+
+            install_dependencies(manager, sandbox_id, original_project)
+
+            baseline_tests = run_tests(
+                manager,
+                sandbox_id,
+                original_project["applications"],
+                original_files,
+            )
 
         for file in files:
             manager.write_file(
@@ -808,6 +832,12 @@ def executor_node(state: AgentState):
         changed_files = [
             file["path"] for file in files
         ]
+        syntax_errors = check_syntax(manager, sandbox_id, changed_files)
+
+        if syntax_errors:
+            raise RuntimeError(
+                "Syntax verification failed:\n" + syntax_errors
+            )
 
         # Detect repository applications.
         project_files = scan_repository(
@@ -824,11 +854,11 @@ def executor_node(state: AgentState):
             project_info,
         )
 
-        if setup_result["status"] != "completed":
+        if setup_result["status"] == "failed":
             failure_details = []
 
             for app in setup_result.get("applications", []):
-                if app["status"] != "completed":
+                if app["status"] == "failed":
                     failure_details.append(
                         f"Directory: {app.get('directory', '.')}\n"
                         f"Command: {app.get('command')}\n"
@@ -845,80 +875,59 @@ def executor_node(state: AgentState):
                 )
             )
 
+        # Run the repository's own tests.
+        repository_tests = run_tests(
+            manager,
+            sandbox_id,
+            project_info["applications"],
+            project_files,
+        )
+
+        execution_output = "\n".join(
+            f"[tests in {directory}] exit code {result['exit_code']}\n"
+            f"{result['output']}"
+            for directory, result in repository_tests.items()
+        )
+
         runner = ApplicationRunner(manager)
-        application_result = None
 
-        # Start multiple applications independently.
-        if project_info["type"] == "multi":
+        # The old server must not keep the port during a retry.
+        runner.stop_all(sandbox_id)
 
-            application_result = runner.start_multiple(
-                sandbox_id=sandbox_id,
-                applications=project_info["applications"],
-            )
+        application_result = runner.start_multiple(
+            sandbox_id=sandbox_id,
+            applications=project_info["applications"],
+        )
+        application_results = application_result["applications"]
 
-            application_results = application_result.get(
-                "applications",
-                [],
-            )
-
-            if application_result["status"] != "running":
-                failures = [
-                    app for app in application_results
-                    if app["status"] != "running"
-                ]
-
-                raise RuntimeError(
-                    "One or more applications failed to start:\n"
-                    + "\n\n".join(
-                        f"{app.get('directory')}: "
-                        f"{app.get('error', app.get('status'))}"
-                        for app in failures
-                    )
+        if application_result["status"] == "failed":
+            raise RuntimeError(
+                "One or more applications failed to start:\n"
+                + "\n\n".join(
+                    f"{app['directory']}: {app['error']}"
+                    for app in application_results
+                    if app["status"] == "failed"
                 )
-
-            # Prefer the frontend application for browser inspection.
-            frontend = next(
-                (
-                    app for app in application_results
-                    if app.get("port") in (5173, 3000)
-                    and (
-                        "client" in app.get("directory", "").lower()
-                        or "frontend" in app.get("directory", "").lower()
-                        or "web" in app.get("directory", "").lower()
-                    )
-                ),
-                application_results[0] if application_results else None,
             )
 
-            if frontend:
-                browser_url = frontend["url"]
-            else:
-                browser_url = None
+        running = [
+            app for app in application_results
+            if app["status"] == "running"
+        ]
 
-        # Preserve existing single-application startup.
-        elif (
-            project_info["type"] == "node"
-            or project_info.get("framework") == "django"
-        ):
-
-            package_json = None
-
-            if project_info["type"] == "node":
-                package_json = manager.read_file(
-                    sandbox_id,
-                    "package.json",
+        # Prefer the frontend application for browser inspection.
+        frontend = next(
+            (
+                app for app in running
+                if any(
+                    word in app["directory"].lower()
+                    for word in ("client", "frontend", "web")
                 )
+            ),
+            running[0] if running else None,
+        )
 
-            application_result = runner.start(
-                sandbox_id=sandbox_id,
-                project_info=project_info,
-                package_json=package_json,
-            )
-
-            browser_url = application_result["url"]
-
-        else:
-            browser_url = None
+        browser_url = frontend["url"] if frontend else None
 
         # Browser inspection.
         browser_results = run_browser_check(
@@ -957,7 +966,9 @@ def executor_node(state: AgentState):
 
             "application_results": application_results,
 
-            "execution_output": "",
+            "baseline_tests": baseline_tests,
+            "repository_tests": repository_tests,
+            "execution_output": execution_output,
             "execution_exit_code": 0,
             "execution_status": "completed",
 
@@ -984,6 +995,8 @@ def executor_node(state: AgentState):
             "browser_status": "failed",
             "browser_console_errors": [],
             "browser_page_errors": [],
+            "baseline_tests": baseline_tests,
+            "repository_tests": {},
         }
 
 
@@ -1013,7 +1026,7 @@ def tester_node(state: AgentState):
     )
 
     for app in dependency_results:
-        if app.get("status") != "completed":
+        if app.get("status") == "failed":
             passed = False
 
     # Check application startup.
@@ -1026,7 +1039,7 @@ def tester_node(state: AgentState):
     )
 
     for app in application_results:
-        if app.get("status") != "running":
+        if app.get("status") == "failed":
             passed = False
 
     # Check browser execution.
@@ -1045,6 +1058,43 @@ def tester_node(state: AgentState):
 
     if console_errors or page_errors:
         passed = False
+
+    # Compare the repository's tests with their result before the change.
+    baseline = state.get("baseline_tests") or {}
+    tests = state.get("repository_tests") or {}
+
+    def failed_before(directory):
+        return baseline.get(directory, {}).get("exit_code", 0) != 0
+
+    failing = [d for d, t in tests.items() if t["exit_code"] != 0]
+    broken = [d for d in failing if not failed_before(d)]
+    failing_before = [d for d in failing if failed_before(d)]
+
+    # Tests that existed before the change must still exist.
+    missing = [d for d in baseline if d not in tests]
+
+    if broken or missing:
+        passed = False
+
+    # "passed" needs real evidence: tests ran, or the app was opened.
+    has_evidence = (
+        any(t["exit_code"] == 0 for t in tests.values())
+        or state.get("browser_status") == "completed"
+    )
+
+    if not passed:
+        verification_status = "failed"
+    elif has_evidence and not failing_before:
+        verification_status = "passed"
+    else:
+        verification_status = "not_verified"
+
+    test_report = (
+        f"\nVERIFICATION STATUS: {verification_status}\n"
+        f"Test exit codes: { {d: t['exit_code'] for d, t in tests.items()} }\n"
+        f"Tests broken by this change: {broken}\n"
+        f"Tests already failing before the change: {failing_before}\n"
+    )
 
     browser_status = state.get(
         "browser_status",
@@ -1092,7 +1142,7 @@ def tester_node(state: AgentState):
     if passed:
 
         test_results = (
-            "DOCKER VERIFICATION PASSED.\n"
+            f"{test_report}\n"
             f"Repository status: "
             f"{state.get('repository_status', 'not_provided')}\n"
             f"Project: {state.get('project_info', {})}\n"
@@ -1121,17 +1171,15 @@ def tester_node(state: AgentState):
 
             test_results += "\nBrowser check skipped.\n"
 
-        test_results += (
-            "\nFull application-specific automated tests "
-            "are not yet implemented."
-        )
+  
 
     else:
 
         test_results = (
             "VERIFICATION FAILED.\n"
+            f"{test_report}"
             f"Exit code: {exit_code}\n"
-            f"Execution output:\n{output[:1500]}\n"
+            f"Execution output:\n{output[-700:]}\n"
             f"Dependency status: "
             f"{state.get('dependency_status')}\n"
             f"Application status: "
@@ -1145,7 +1193,11 @@ def tester_node(state: AgentState):
 
     return {
         "test_results": test_results,
-        "tests_passed": passed,
+        "verification_status": verification_status,
+        # None = not verified: no retry, but not a pass either.
+        "tests_passed": (
+            None if verification_status == "not_verified" else passed
+        ),
     }
 
 # --------------------------------------------------
@@ -1278,9 +1330,16 @@ def final_response_node(state: AgentState):
                 f"{state.get('browser_status', 'skipped')}\n"
             )
 
-        message += (
-            "\nNote: Full application-specific automated tests "
-            "are not yet implemented."
+    elif (
+        state.get("is_approved")
+        and state.get("verification_status") == "not_verified"
+    ):
+
+        message = (
+            "CODE GENERATED AND REVIEWED, BUT NOT VERIFIED.\n"
+            "No passing tests or runnable application were found. "
+            "Please review the change yourself.\n\n"
+            f"{state.get('test_results', '')}"
         )
 
     elif state.get("workspace_status") == "failed":

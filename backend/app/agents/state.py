@@ -49,7 +49,10 @@ class AgentState(TypedDict):
 
     # Testing
     test_results: NotRequired[str]
-    tests_passed: NotRequired[bool]
+    tests_passed: NotRequired[bool | None]
+    baseline_tests: NotRequired[dict[str, Any]]
+    repository_tests: NotRequired[dict[str, Any]]
+    verification_status: NotRequired[str]
 
     # Debugging
     retry_count: NotRequired[int]

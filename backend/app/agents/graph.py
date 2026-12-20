@@ -47,7 +47,8 @@ def review_router(state: AgentState):
 
 def test_router(state: AgentState):
 
-    if state.get("tests_passed", False):
+    # True = passed, None = nothing could be verified. Neither needs a retry.
+    if state.get("tests_passed") is not False:
         return "final"
 
     if state.get("retry_count", 0) < state.get("max_retries", 2):
