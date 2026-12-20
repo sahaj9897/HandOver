@@ -4,35 +4,46 @@ from typing import Any
 
 def get_install_command(project_info: dict[str, Any]) -> str | None:
     """
-    Generate a dependency installation command
-    based on detected project type.
+    Generate an installation command for a single application.
     """
 
     project_type = project_info.get("type")
+    directory = project_info.get("directory", ".")
+    prefix = "" if directory == "." else f"cd '{directory}' && "
 
     if project_type == "node":
-        return "npm install --no-audit --no-fund"
+        lockfile = project_info.get("lockfile")
+
+        if lockfile == "package-lock.json":
+            install_command = "npm ci --no-audit --no-fund"
+        elif lockfile == "yarn.lock":
+            install_command = "yarn install --non-interactive"
+        elif lockfile == "pnpm-lock.yaml":
+            install_command = "pnpm install --no-frozen-lockfile"
+        else:
+            install_command = "npm install --no-audit --no-fund"
+
+        return prefix + install_command
 
     if project_type == "python":
-
         framework = project_info.get("framework")
 
         if framework == "django":
             return (
-                "if [ -f requirements.txt ]; then "
-                "python3 -m venv .venv && "
-                ".venv/bin/pip install -r requirements.txt; "
-                "fi"
+                prefix
+                + "python3 -m venv .venv && "
+                + ".venv/bin/pip install -r requirements.txt"
             )
 
         return (
-            "if [ -f requirements.txt ]; then "
-            "python3 -m venv .venv && "
-            ".venv/bin/pip install -r requirements.txt; "
-            "elif [ -f pyproject.toml ]; then "
-            "python3 -m venv .venv && "
-            ".venv/bin/pip install .; "
-            "fi"
+            prefix
+            + "if [ -f requirements.txt ]; then "
+            + "python3 -m venv .venv && "
+            + ".venv/bin/pip install -r requirements.txt; "
+            + "elif [ -f pyproject.toml ]; then "
+            + "python3 -m venv .venv && "
+            + ".venv/bin/pip install .; "
+            + "fi"
         )
 
     return None
@@ -44,37 +55,56 @@ def install_dependencies(
     project_info: dict[str, Any],
 ) -> dict[str, Any]:
     """
-    Install project dependencies inside Docker.
+    Install dependencies independently for every detected application.
     """
 
-    command = get_install_command(project_info)
+    applications = project_info.get("applications")
 
-    if command is None:
-        return {
-            "status": "skipped",
-            "output": "No supported dependency installation strategy.",
-            "exit_code": None,
-        }
+    if not applications:
+        applications = [project_info]
 
-    try:
-        result = manager.execute_command(
-            sandbox_id,
-            command,
-        )
+    results = []
 
-        exit_code = result.get("exit_code")
+    for application in applications:
+        command = get_install_command(application)
 
-        return {
-            "status": "completed" if exit_code == 0 else "failed",
-            "output": result.get("output", ""),
-            "exit_code": exit_code,
-            "command": command,
-        }
+        if command is None:
+            results.append({
+                "directory": application.get("directory", "."),
+                "status": "skipped",
+                "output": "No supported dependency installation strategy.",
+                "exit_code": None,
+                "command": None,
+            })
+            continue
 
-    except Exception as exc:
-        return {
-            "status": "failed",
-            "output": str(exc),
-            "exit_code": 1,
-            "command": command,
-        }
+        try:
+            result = manager.execute_command(sandbox_id, command)
+            exit_code = result.get("exit_code")
+
+            results.append({
+                "directory": application.get("directory", "."),
+                "status": "completed" if exit_code == 0 else "failed",
+                "output": result.get("output", ""),
+                "exit_code": exit_code,
+                "command": command,
+            })
+
+        except Exception as exc:
+            results.append({
+                "directory": application.get("directory", "."),
+                "status": "failed",
+                "output": str(exc),
+                "exit_code": 1,
+                "command": command,
+            })
+
+    all_completed = bool(results) and all(
+        result["status"] == "completed"
+        for result in results
+    )
+
+    return {
+        "status": "completed" if all_completed else "failed",
+        "applications": results,
+    }

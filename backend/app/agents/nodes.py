@@ -142,19 +142,33 @@ def response_text(response):
 # --------------------------------------------------
 
 def scan_repository(manager, sandbox_id: str):
+    """
+    Scan the complete repository while excluding generated,
+    dependency, and version-control directories.
+    """
 
     command = (
-        "find . -type f "
-        "-not -path './.git/*' "
-        "-not -path './node_modules/*' "
-        "-not -path './.venv/*' "
-        "-not -path './venv/*' "
-        "-not -path './__pycache__/*' "
-        "-not -path './dist/*' "
-        "-not -path './build/*' "
-        "-not -path './.next/*' "
-        "-not -path './coverage/*' "
-        "| sed 's|^./||' | head -1000"
+        "find . "
+        "\\( "
+        "-type d "
+        "\\( "
+        "-name .git "
+        "-o -name node_modules "
+        "-o -name .venv "
+        "-o -name venv "
+        "-o -name __pycache__ "
+        "-o -name dist "
+        "-o -name build "
+        "-o -name .next "
+        "-o -name coverage "
+        "-o -name .pytest_cache "
+        "-o -name target "
+        "-o -name vendor "
+        "\\) "
+        "-prune "
+        "\\) "
+        "-o -type f -print "
+        "| sort"
     )
 
     result = manager.execute_command(
@@ -168,11 +182,13 @@ def scan_repository(manager, sandbox_id: str):
             + result.get("output", "")
         )
 
-    return [
-        path.strip()
+    files = [
+        path.strip().removeprefix("./")
         for path in result.get("output", "").splitlines()
         if path.strip()
     ]
+
+    return files
 
 
 # --------------------------------------------------
@@ -187,6 +203,7 @@ def build_repository_context(manager, sandbox_id):
         "package.json",
         "pyproject.toml",
         "requirements.txt",
+        "Pipfile",
         "pom.xml",
         "build.gradle",
         "build.gradle.kts",
@@ -202,6 +219,12 @@ def build_repository_context(manager, sandbox_id):
         "README.txt",
         "README.rst",
         "AGENTS.md",
+        "vite.config.js",
+        "vite.config.ts",
+        "next.config.js",
+        "next.config.ts",
+        "tsconfig.json",
+        "manage.py",
     }
 
     source_extensions = {
@@ -225,51 +248,158 @@ def build_repository_context(manager, sandbox_id):
         ".sql",
     }
 
+    # Never include secret files or dependency lockfiles
+    # in the LLM context.
+    excluded_names = {
+        ".env",
+        ".env.local",
+        ".env.production",
+        ".env.development",
+        "package-lock.json",
+        "yarn.lock",
+        "pnpm-lock.yaml",
+        "poetry.lock",
+        "Pipfile.lock",
+        "Cargo.lock",
+        "composer.lock",
+        "Gemfile.lock",
+        "id_rsa",
+        "id_ed25519",
+    }
+
+    def safe_to_read(path):
+        name = PurePosixPath(path).name.lower()
+
+        if name in excluded_names:
+            return False
+
+        if name.startswith(".env."):
+            return False
+
+        if name.endswith((".pem", ".key", ".p12", ".pfx")):
+            return False
+
+        return True
+
     selected_files = []
+    selected_set = set()
 
-    # Include configuration and documentation files.
+    def add_file(path):
+        if path in selected_set:
+            return
+
+        if not safe_to_read(path):
+            return
+
+        selected_files.append(path)
+        selected_set.add(path)
+
+    # 1. Include important manifests and configuration files.
     for path in files:
+        if PurePosixPath(path).name in important_names:
+            add_file(path)
 
-        name = PurePosixPath(path).name
+    # 2. Include likely application entry points.
+    entry_names = {
+        "index.js",
+        "index.jsx",
+        "index.ts",
+        "index.tsx",
+        "server.js",
+        "server.ts",
+        "main.py",
+        "app.py",
+        "main.go",
+        "main.rs",
+        "Program.cs",
+        "App.js",
+        "App.jsx",
+        "App.tsx",
+    }
 
-        if name in important_names:
-            selected_files.append(path)
-
-    # Include representative source files.
     for path in files:
+        if PurePosixPath(path).name in entry_names:
+            add_file(path)
 
+    # 3. Include representative source files from each
+    # top-level application directory.
+    source_groups = {}
+
+    for path in files:
         parsed = PurePosixPath(path)
 
         if parsed.suffix.lower() not in source_extensions:
             continue
 
-        if path in selected_files:
+        if path in selected_set or not safe_to_read(path):
             continue
 
-        selected_files.append(path)
+        group = (
+            parsed.parts[0]
+            if len(parsed.parts) > 1
+            else "."
+        )
 
-        if len(selected_files) >= 12:
+        source_groups.setdefault(group, []).append(path)
+
+    # Select files round-robin so one large folder
+    # cannot consume the entire source-file allowance.
+    group_lists = list(source_groups.values())
+
+    source_limit = 24
+    source_count = 0
+    index = 0
+
+    while source_count < source_limit:
+
+        added_in_round = False
+
+        for group in group_lists:
+            if index < len(group):
+                add_file(group[index])
+                source_count += 1
+                added_in_round = True
+
+                if source_count >= source_limit:
+                    break
+
+        if not added_in_round:
             break
 
-    context_parts = []
+        index += 1
+
+    # 4. Build a useful repository tree.
+    tree_limit = 500
+
+    tree = files[:tree_limit]
+
+    tree_text = "\n".join(tree)
+
+    if len(files) > tree_limit:
+        tree_text += (
+            f"\n... {len(files) - tree_limit} "
+            "additional files omitted from display."
+        )
+
+    context_parts = [
+        "REPOSITORY FILE TREE:",
+        tree_text,
+        "\nREPOSITORY FILE COUNT:",
+        str(len(files)),
+        "\nSELECTED FILE CONTENTS:",
+    ]
 
     total_chars = 0
-    max_total_chars = 3000
-    max_file_chars = 600
+    max_total_chars = 24000
+    max_file_chars = 3500
 
-    context_parts.append("REPOSITORY FILE TREE:")
-    context_parts.append("\n".join(files[:60]))
-
-    context_parts.append("\nRELEVANT FILE CONTENTS:")
-
-    # Read selected files from the Docker workspace.
+    # 5. Read selected files using a larger context budget.
     for path in selected_files:
 
         if total_chars >= max_total_chars:
             break
 
         try:
-
             content = manager.read_file(
                 sandbox_id,
                 path,
@@ -294,7 +424,6 @@ def build_repository_context(manager, sandbox_id):
             total_chars += len(section)
 
         except Exception as exc:
-
             context_parts.append(
                 f"\n--- FILE: {path} ---\n"
                 f"Could not read file: {exc}\n"
@@ -643,34 +772,33 @@ def run_browser_check(manager, sandbox_id, browser_url):
 # DOCKER EXECUTOR NODE
 # --------------------------------------------------
 
+
+
 def executor_node(state: AgentState):
 
     manager = get_sandbox_manager()
-
     sandbox_id = state.get("sandbox_id")
 
-    try:
+    setup_result = {
+        "status": "not_started",
+        "applications": [],
+    }
 
+    application_results = []
+
+    try:
         if not sandbox_id:
             raise RuntimeError(
                 "Executor received no prepared sandbox."
             )
 
         if state.get("workspace_status") != "ready":
-            raise RuntimeError(
-                "Workspace is not ready."
-            )
+            raise RuntimeError("Workspace is not ready.")
 
-        # Repository was already cloned before Planner.
-        # Never clone it again during execution or retries.
+        # Parse and apply generated code changes.
+        files = parse_code_changes(state["code_changes"])
 
-        files = parse_code_changes(
-            state["code_changes"]
-        )
-
-        # Apply generated changes to existing workspace.
         for file in files:
-
             manager.write_file(
                 sandbox_id,
                 file["path"],
@@ -678,27 +806,16 @@ def executor_node(state: AgentState):
             )
 
         changed_files = [
-            file["path"]
-            for file in files
+            file["path"] for file in files
         ]
 
-        # Scan repository after applying changes.
+        # Detect repository applications.
         project_files = scan_repository(
             manager,
             sandbox_id,
         )
 
         project_info = detect_project(project_files)
-
-        # Read package.json for Node projects.
-        package_json = None
-
-        if project_info["type"] == "node":
-
-            package_json = manager.read_file(
-                sandbox_id,
-                "package.json",
-            )
 
         # Install dependencies.
         setup_result = install_dependencies(
@@ -707,41 +824,90 @@ def executor_node(state: AgentState):
             project_info,
         )
 
-        if setup_result["status"] == "failed":
+        if setup_result["status"] != "completed":
+            failure_details = []
+
+            for app in setup_result.get("applications", []):
+                if app["status"] != "completed":
+                    failure_details.append(
+                        f"Directory: {app.get('directory', '.')}\n"
+                        f"Command: {app.get('command')}\n"
+                        f"Exit code: {app.get('exit_code')}\n"
+                        f"Output: {app.get('output', '')}"
+                    )
+
             raise RuntimeError(
                 "Dependency installation failed:\n"
-                + setup_result.get("output", "")
-            )
-
-        # Python syntax verification.
-        execution_output = ""
-        execution_exit_code = 0
-
-        if project_info["type"] == "python":
-
-            result = manager.execute_command(
-                sandbox_id,
-                "python -m compileall -q .",
-            )
-
-            execution_output = result.get("output", "")
-            execution_exit_code = result.get("exit_code")
-
-            if execution_exit_code != 0:
-                raise RuntimeError(
-                    "Python syntax verification failed:\n"
-                    + execution_output
+                + (
+                    "\n\n".join(failure_details)
+                    if failure_details
+                    else str(setup_result)
                 )
+            )
 
-        # Start supported applications.
+        runner = ApplicationRunner(manager)
         application_result = None
 
-        if (
+        # Start multiple applications independently.
+        if project_info["type"] == "multi":
+
+            application_result = runner.start_multiple(
+                sandbox_id=sandbox_id,
+                applications=project_info["applications"],
+            )
+
+            application_results = application_result.get(
+                "applications",
+                [],
+            )
+
+            if application_result["status"] != "running":
+                failures = [
+                    app for app in application_results
+                    if app["status"] != "running"
+                ]
+
+                raise RuntimeError(
+                    "One or more applications failed to start:\n"
+                    + "\n\n".join(
+                        f"{app.get('directory')}: "
+                        f"{app.get('error', app.get('status'))}"
+                        for app in failures
+                    )
+                )
+
+            # Prefer the frontend application for browser inspection.
+            frontend = next(
+                (
+                    app for app in application_results
+                    if app.get("port") in (5173, 3000)
+                    and (
+                        "client" in app.get("directory", "").lower()
+                        or "frontend" in app.get("directory", "").lower()
+                        or "web" in app.get("directory", "").lower()
+                    )
+                ),
+                application_results[0] if application_results else None,
+            )
+
+            if frontend:
+                browser_url = frontend["url"]
+            else:
+                browser_url = None
+
+        # Preserve existing single-application startup.
+        elif (
             project_info["type"] == "node"
             or project_info.get("framework") == "django"
         ):
 
-            runner = ApplicationRunner(manager)
+            package_json = None
+
+            if project_info["type"] == "node":
+                package_json = manager.read_file(
+                    sandbox_id,
+                    "package.json",
+                )
 
             application_result = runner.start(
                 sandbox_id=sandbox_id,
@@ -749,17 +915,12 @@ def executor_node(state: AgentState):
                 package_json=package_json,
             )
 
-        # Determine browser URL.
-        browser_url = (
-            state.get("browser_url")
-            or (
-                application_result["url"]
-                if application_result
-                else None
-            )
-        )
+            browser_url = application_result["url"]
 
-        # Inspect application using browser.
+        else:
+            browser_url = None
+
+        # Browser inspection.
         browser_results = run_browser_check(
             manager,
             sandbox_id,
@@ -775,20 +936,31 @@ def executor_node(state: AgentState):
             ),
             "changed_files": changed_files,
             "project_info": project_info,
+
             "dependency_status": setup_result["status"],
-            "execution_output": execution_output,
-            "execution_exit_code": execution_exit_code,
-            "execution_status": "completed",
+            "dependency_installation_results": setup_result.get(
+                "applications",
+                [],
+            ),
+
             "application_status": (
                 application_result["status"]
                 if application_result
                 else "not_started"
             ),
+
             "application_url": (
-                application_result["url"]
-                if application_result
+                browser_url
+                if browser_url
                 else None
             ),
+
+            "application_results": application_results,
+
+            "execution_output": "",
+            "execution_exit_code": 0,
+            "execution_status": "completed",
+
             **browser_results,
         }
 
@@ -799,8 +971,16 @@ def executor_node(state: AgentState):
             "execution_output": str(exc),
             "execution_exit_code": 1,
             "execution_status": "failed",
-            "dependency_status": "failed",
+
+            "dependency_status": setup_result["status"],
+            "dependency_installation_results": setup_result.get(
+                "applications",
+                [],
+            ),
+
             "application_status": "failed",
+            "application_results": application_results,
+
             "browser_status": "failed",
             "browser_console_errors": [],
             "browser_page_errors": [],
@@ -810,6 +990,7 @@ def executor_node(state: AgentState):
 # --------------------------------------------------
 # TESTER AGENT
 # --------------------------------------------------
+
 
 def tester_node(state: AgentState):
 
@@ -822,12 +1003,33 @@ def tester_node(state: AgentState):
         and state.get("execution_status") == "completed"
     )
 
+    # Check dependency installation.
     if state.get("dependency_status") == "failed":
         passed = False
 
+    dependency_results = state.get(
+        "dependency_installation_results",
+        [],
+    )
+
+    for app in dependency_results:
+        if app.get("status") != "completed":
+            passed = False
+
+    # Check application startup.
     if state.get("application_status") == "failed":
         passed = False
 
+    application_results = state.get(
+        "application_results",
+        [],
+    )
+
+    for app in application_results:
+        if app.get("status") != "running":
+            passed = False
+
+    # Check browser execution.
     if state.get("browser_status") == "failed":
         passed = False
 
@@ -849,6 +1051,44 @@ def tester_node(state: AgentState):
         "skipped",
     )
 
+    # Build dependency installation report.
+    dependency_report = ""
+
+    if dependency_results:
+
+        dependency_report += "\nDEPENDENCY INSTALLATION DETAILS:\n"
+
+        for app in dependency_results:
+
+            dependency_report += (
+                f"\nDirectory: {app.get('directory', '.')}\n"
+                f"Status: {app.get('status', 'unknown')}\n"
+                f"Command: {app.get('command', 'unknown')}\n"
+                f"Exit code: {app.get('exit_code')}\n"
+                f"Output: {app.get('output', '')[:1000]}\n"
+            )
+
+    # Build application startup report.
+    application_report = ""
+
+    if application_results:
+
+        application_report += "\nAPPLICATION STARTUP DETAILS:\n"
+
+        for app in application_results:
+
+            application_report += (
+                f"\nDirectory: {app.get('directory', '.')}\n"
+                f"Status: {app.get('status', 'unknown')}\n"
+                f"Port: {app.get('port', 'unknown')}\n"
+                f"URL: {app.get('url') or 'Not available'}\n"
+            )
+
+            if app.get("error"):
+                application_report += (
+                    f"Error: {app['error']}\n"
+                )
+
     if passed:
 
         test_results = (
@@ -860,6 +1100,8 @@ def tester_node(state: AgentState):
             f"{state.get('dependency_status', 'unknown')}\n"
             f"Application status: "
             f"{state.get('application_status', 'not_started')}\n"
+            f"{dependency_report}"
+            f"{application_report}"
         )
 
         if browser_status == "completed":
@@ -897,13 +1139,14 @@ def tester_node(state: AgentState):
             f"Browser status: {browser_status}\n"
             f"Console errors: {console_errors}\n"
             f"Page errors: {page_errors}\n"
+            f"{dependency_report}"
+            f"{application_report}"
         )
 
     return {
         "test_results": test_results,
         "tests_passed": passed,
     }
-
 
 # --------------------------------------------------
 # DEBUGGER AGENT
@@ -951,9 +1194,20 @@ Suggest specific corrections for the Coder.
 # FINAL RESPONSE
 # --------------------------------------------------
 
+
 def final_response_node(state: AgentState):
 
     sandbox_id = state.get("sandbox_id")
+
+    dependency_results = state.get(
+        "dependency_installation_results",
+        [],
+    )
+
+    application_results = state.get(
+        "application_results",
+        [],
+    )
 
     if (
         state.get("tests_passed")
@@ -961,40 +1215,108 @@ def final_response_node(state: AgentState):
     ):
 
         message = (
-            "Implementation reviewed successfully. "
-            "Docker verification passed."
+            "IMPLEMENTATION COMPLETED SUCCESSFULLY.\n\n"
+            "Code review: Approved\n"
+            "Docker verification: Passed\n"
         )
 
         if state.get("repository_status") == "cloned":
-            message += " GitHub repository was cloned successfully."
-
-        if state.get("browser_status") == "completed":
-            message += " Browser inspection completed successfully."
+            message += "Repository: Cloned successfully\n"
 
         message += (
-            " Full application-specific automated tests "
+            f"Dependency installation: "
+            f"{state.get('dependency_status', 'unknown')}\n"
+        )
+
+        if dependency_results:
+
+            message += "\nDEPENDENCY INSTALLATION RESULTS:\n"
+
+            for app in dependency_results:
+                message += (
+                    f"- {app.get('directory', '.')}: "
+                    f"{app.get('status', 'unknown')}\n"
+                )
+
+        message += (
+            f"\nApplication status: "
+            f"{state.get('application_status', 'not_started')}\n"
+        )
+
+        if application_results:
+
+            message += "\nAPPLICATION STARTUP RESULTS:\n"
+
+            for app in application_results:
+
+                message += (
+                    f"- Directory: {app.get('directory', '.')}\n"
+                    f"  Status: {app.get('status', 'unknown')}\n"
+                    f"  Port: {app.get('port', 'unknown')}\n"
+                    f"  URL: {app.get('url') or 'Not available'}\n"
+                )
+
+                if app.get("error"):
+                    message += f"  Error: {app['error']}\n"
+
+        elif state.get("application_url"):
+
+            message += (
+                f"Application URL: "
+                f"{state['application_url']}\n"
+            )
+
+        if state.get("browser_status") == "completed":
+            message += (
+                "\nBrowser inspection: Completed successfully\n"
+                f"Page title: {state.get('browser_title', '')}\n"
+            )
+
+        else:
+            message += (
+                "\nBrowser inspection: "
+                f"{state.get('browser_status', 'skipped')}\n"
+            )
+
+        message += (
+            "\nNote: Full application-specific automated tests "
             "are not yet implemented."
         )
 
     elif state.get("workspace_status") == "failed":
 
         message = (
-            "Workspace preparation failed. "
-            "Check repository cloning and Docker errors."
+            "WORKSPACE PREPARATION FAILED.\n"
+            "Check repository cloning and Docker errors.\n"
+            f"Details: {state.get('execution_output', '')}"
         )
 
     elif state.get("is_approved"):
 
         message = (
-            "Code review approved, but verification failed. "
-            "Check execution and test results."
+            "CODE REVIEW APPROVED, BUT VERIFICATION FAILED.\n\n"
+            f"Execution status: "
+            f"{state.get('execution_status', 'unknown')}\n"
+            f"Dependency status: "
+            f"{state.get('dependency_status', 'unknown')}\n"
+            f"Application status: "
+            f"{state.get('application_status', 'unknown')}\n"
+            f"Browser status: "
+            f"{state.get('browser_status', 'unknown')}\n\n"
+            f"Execution details:\n"
+            f"{state.get('execution_output', '')}\n\n"
+            f"Test results:\n"
+            f"{state.get('test_results', '')}"
         )
 
     else:
 
         message = (
-            "Implementation could not be approved. "
-            "Review the feedback before proceeding."
+            "IMPLEMENTATION COULD NOT BE APPROVED.\n\n"
+            f"Review feedback:\n"
+            f"{state.get('review_feedback', '')}\n\n"
+            f"Test results:\n"
+            f"{state.get('test_results', '')}"
         )
 
     return {

@@ -11,7 +11,7 @@ from docker.errors import DockerException, NotFound
 
 
 class DockerBrowserProvider:
-    IMAGE = "handover-playwright:1.66.0"
+    IMAGE = "handover-browser:1.0.0"
     SERVICE_PORT = 8765
 
     def __init__(self):
@@ -319,18 +319,35 @@ except Exception as exc:
 
         self._call(sandbox_id, "close_browser", {})
 
+
     def terminate_browser(self, sandbox_id: str) -> None:
+        safe_id = self._safe_id(sandbox_id)
+
+        # Remove any locally tracked browser information.
         container = self.browsers.pop(sandbox_id, None)
         self.tokens.pop(sandbox_id, None)
 
+        # A new provider instance may not know about the container.
+        # Look it up using its deterministic Docker name.
         if container is None:
-            return
+            container_name = f"handover-browser-{safe_id}"
 
-        try:
-            container.remove(force=True)
-        except NotFound:
-            pass
-        except DockerException as exc:
-            raise RuntimeError(
-                f"Failed to remove browser container: {exc}"
-            ) from exc
+            try:
+                container = self.client.containers.get(container_name)
+            except NotFound:
+                container = None
+
+        # Stop and remove the browser container.
+        if container is not None:
+            try:
+                container.remove(force=True, v=True)
+                print(
+                    f"Browser container removed: "
+                    f"handover-browser-{safe_id}"
+                )
+            except NotFound:
+                pass
+            except DockerException as exc:
+                raise RuntimeError(
+                    f"Failed to remove browser container: {exc}"
+                ) from exc

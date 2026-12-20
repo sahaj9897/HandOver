@@ -1,70 +1,118 @@
 
 import json
+from pathlib import PurePosixPath
 from typing import Any
 
 
 def detect_project(files: list[str]) -> dict[str, Any]:
     """
-    Detect the project type using repository file paths.
+    Detect applications in a repository, including nested applications.
     """
 
     file_set = set(files)
 
-    has_package = "package.json" in file_set
-    has_requirements = "requirements.txt" in file_set
-    has_pyproject = "pyproject.toml" in file_set
-    has_manage = "manage.py" in file_set
+    # Find every Node.js application.
+    node_applications = []
 
-    if has_package:
-        return {
+    for path in sorted(file_set):
+        if PurePosixPath(path).name != "package.json":
+            continue
+
+        directory = str(PurePosixPath(path).parent)
+
+        if directory == ".":
+            directory = "."
+
+        def exists_in_directory(name: str) -> bool:
+            return (
+                f"{directory}/{name}" in file_set
+                if directory != "."
+                else name in file_set
+            )
+
+        if exists_in_directory("package-lock.json"):
+            lockfile = "package-lock.json"
+        elif exists_in_directory("yarn.lock"):
+            lockfile = "yarn.lock"
+        elif exists_in_directory("pnpm-lock.yaml"):
+            lockfile = "pnpm-lock.yaml"
+        else:
+            lockfile = None
+
+        framework = "node"
+
+        if any(
+            exists_in_directory(name)
+            for name in (
+                "vite.config.js",
+                "vite.config.ts",
+                "vite.config.mjs",
+                "vite.config.mts",
+            )
+        ):
+            framework = "vite"
+
+        node_applications.append({
             "type": "node",
-            "framework": "react" if any(
-                path in file_set
-                for path in [
-                    "vite.config.js",
-                    "vite.config.ts",
-                    "vite.config.mjs",
-                    "vite.config.mts",
-                ]
-            ) else "node",
-            "install_command": "npm install",
-            "start_command": None,
+            "framework": framework,
+            "directory": directory,
             "package_manager": "npm",
-        }
+            "lockfile": lockfile,
+        })
 
-    if has_manage:
-        return {
+    # Find Python applications using their existing root-level conventions.
+    python_application = None
+
+    if "manage.py" in file_set:
+        python_application = {
             "type": "python",
             "framework": "django",
-            "install_command": (
-                "if [ -f requirements.txt ]; then "
-                "pip install -r requirements.txt; fi"
-            ),
-            "start_command": "python manage.py runserver 0.0.0.0:8000",
+            "directory": ".",
+            "package_manager": "pip",
+        }
+    elif "requirements.txt" in file_set or "pyproject.toml" in file_set:
+        python_application = {
+            "type": "python",
+            "framework": "python",
+            "directory": ".",
             "package_manager": "pip",
         }
 
-    if has_requirements or has_pyproject:
+    applications = node_applications.copy()
+
+    if python_application:
+        applications.append(python_application)
+
+    # Preserve the existing project information for single applications.
+    if len(applications) == 1:
+        application = applications[0]
+
         return {
-            "type": "python",
-            "framework": "python",
-            "install_command": (
-                "if [ -f requirements.txt ]; then "
-                "pip install -r requirements.txt; "
-                "elif [ -f pyproject.toml ]; then "
-                "pip install .; fi"
-            ),
+            **application,
+            "install_command": None,
             "start_command": None,
-            "package_manager": "pip",
+            "applications": applications,
+        }
+
+    if len(applications) > 1:
+        return {
+            "type": "multi",
+            "framework": None,
+            "install_command": None,
+            "start_command": None,
+            "package_manager": None,
+            "applications": applications,
         }
 
     if "main.py" in file_set or "app.py" in file_set:
         return {
             "type": "python",
             "framework": "python",
+            "directory": ".",
             "install_command": None,
             "start_command": None,
             "package_manager": "pip",
+            "applications": [],
         }
 
     return {
@@ -73,6 +121,7 @@ def detect_project(files: list[str]) -> dict[str, Any]:
         "install_command": None,
         "start_command": None,
         "package_manager": None,
+        "applications": [],
     }
 
 
