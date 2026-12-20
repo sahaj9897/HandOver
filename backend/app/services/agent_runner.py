@@ -1,5 +1,6 @@
 
 import time
+import uuid
 from datetime import datetime, timezone
 
 from sqlalchemy.exc import SQLAlchemyError
@@ -9,8 +10,10 @@ from app.models.task import Task
 from app.models.agent_run import AgentRun
 from app.schemas.event import EventCreate
 from app.services.event_service import create_event
-from app.sandbox.manager import SandboxManager
 from app.agents.graph import build_graph
+from app.agents.nodes import get_sandbox_manager
+from app.integration.github.connections import get_valid_github_access_token
+from app.models.github_connections import GitHubConnection
 
 
 # --------------------------------------------------
@@ -66,241 +69,124 @@ def execute_db_operation(operation, retries=3):
 def mark_workflow_started(task_id, run_id):
 
     def operation(db):
-
-        task = db.query(Task).filter(
-            Task.id == task_id
-        ).first()
-
-        run = db.query(AgentRun).filter(
-            AgentRun.id == run_id
-        ).first()
+        task = db.get(Task, task_id)
+        run = db.get(AgentRun, run_id)
 
         if not task or not run:
             raise ValueError("Task or AgentRun not found.")
 
-        if not task.project:
-            raise ValueError("Project not found for task.")
+        run_input = run.input_data or {}
+        task.status = run.status = "running"
 
-        project = task.project
-
-        # Copy all required values before session closes.
-        task_description = task.description or task.title
-        repository_url = project.repository_url
-        default_branch = project.default_branch
-        run_input = dict(run.input_data or {})
-
-        selected_branch = (
-            run_input.get("repository_branch")
-            or default_branch
-        )
-
-        task.status = "running"
-        run.status = "running"
-
-        create_event(
-            db,
-            EventCreate(
-                agent_run_id=run.id,
-                event_type="workflow_started",
-                description="Agent workflow started.",
-                event_data={},
+        state = {
+            "task": run_input.get("task") or task.description or task.title,
+            "sandbox_id": f"run-{uuid.uuid4().hex[:16]}",
+            "repository_url": task.project.repository_url,
+            "repository_branch": (
+                run_input.get("repository_branch")
+                or task.project.default_branch
             ),
-        )
-
-        return {
-            "task": task_description,
-            "repository_url": repository_url,
-            "repository_branch": selected_branch,
-            "retry_count": 0,
-            "max_retries": 2,
         }
 
+        # "Request changes" continues from the earlier run's patch.
+        if run_input.get("previous_run_id"):
+            previous = db.get(AgentRun, run_input["previous_run_id"])
+            state["previous_patch"] = previous.output_data.get("_patch", "")
+            state["user_feedback"] = run_input["feedback"]
+
+        # Private repositories need the user's own token.
+        token = None
+        if run_input.get("_connection_id"):
+            connection = db.get(GitHubConnection, run_input["_connection_id"])
+            if connection:
+                token = get_valid_github_access_token(db, connection)
+
+        return state, token
+
     return execute_db_operation(operation)
+
+
+# --------------------------------------------------
+# PROGRESS EVENTS
+# --------------------------------------------------
+
+class TaskStopped(Exception):
+    """The user pressed Stop."""
+
+
+_stop_requests: set[int] = set()
+
+
+def request_stop(run_id: int):
+    """Works because the tasks run inside this backend process."""
+    _stop_requests.add(run_id)
+
+
+def event_writer(run_id):
+
+    def check():
+        if run_id in _stop_requests:
+            raise TaskStopped()
+
+    def emit(event_type, description, event_data=None):
+        try:
+            with SessionLocal() as db:
+                create_event(db, EventCreate(
+                    agent_run_id=run_id,
+                    event_type=event_type,
+                    description=str(description).replace("\x00", "")[:2000],
+                    event_data=event_data,
+                ))
+        except Exception as exc:
+            # Progress is nice to have. It must not stop the task.
+            print(f"Could not save an event: {exc}")
+        check()
+
+    emit.check = check
+    return emit
 
 
 # --------------------------------------------------
 # SAVE WORKFLOW RESULT
 # --------------------------------------------------
 
-def save_workflow_result(task_id, run_id, result):
-
-    workspace_failed = (
-        result.get("workspace_status") != "ready"
-    )
-
-    execution_failed = (
-        result.get("execution_status") == "failed"
-    )
-
-    tests_failed = (
-        result.get("tests_passed") is False
-    )
-
-    approval_failed = (
-        result.get("is_approved") is False
-    )
-
-    task_failed = (
-        workspace_failed
-        or execution_failed
-        or tests_failed
-        or approval_failed
-    )
-
-    output_data = dict(result)
+def finish_run(task_id, run_id, status, output_data):
 
     def operation(db):
-
-        task = db.query(Task).filter(
-            Task.id == task_id
-        ).first()
-
-        run = db.query(AgentRun).filter(
-            AgentRun.id == run_id
-        ).first()
+        task = db.get(Task, task_id)
+        run = db.get(AgentRun, run_id)
 
         if not task or not run:
             raise ValueError("Task or AgentRun not found.")
 
-        if task_failed:
-            final_status = "failed"
-        elif result.get("verification_status") == "not_verified":
-            final_status = "needs_review"
-        else:
-            final_status = "completed"
-
-        run.status = final_status
-
+        task.status = run.status = status
         run.output_data = output_data
         run.completed_at = datetime.now(timezone.utc)
 
-        task.status = final_status
-
-        if task_failed:
-
-            create_event(
-                db,
-                EventCreate(
-                    agent_run_id=run.id,
-                    event_type="workflow_failed",
-                    description=(
-                        "Agent workflow finished, but one or more "
-                        "steps failed."
-                    ),
-                    event_data={
-                        "workspace_status": result.get(
-                            "workspace_status"
-                        ),
-                        "execution_status": result.get(
-                            "execution_status"
-                        ),
-                        "tests_passed": result.get(
-                            "tests_passed"
-                        ),
-                        "is_approved": result.get(
-                            "is_approved"
-                        ),
-                    },
-                ),
-            )
-
-        else:
-
-            create_event(
-                db,
-                EventCreate(
-                    agent_run_id=run.id,
-                    event_type=f"workflow_{final_status}",
-                    description=(
-                        "Agent workflow completed successfully."
-                        if final_status == "completed"
-                        else "Code generated, but it could not be verified."
-                    ),
-                    event_data={},
-                ),
-            )
-
-        return {
-            "task_failed": task_failed,
-            "sandbox_id": result.get("sandbox_id"),
-        }
-
-    return execute_db_operation(operation)
+    execute_db_operation(operation)
 
 
-# --------------------------------------------------
-# MARK WORKFLOW FAILED
-# --------------------------------------------------
-
-def mark_workflow_failed(task_id, run_id, error):
+def recover_runs():
+    """Called at startup: nothing can still be running."""
 
     def operation(db):
-
-        run = db.query(AgentRun).filter(
-            AgentRun.id == run_id
-        ).first()
-
-        task = db.query(Task).filter(
-            Task.id == task_id
-        ).first()
-
-        if run:
-
-            run.status = "failed"
-            run.output_data = {
-                "error": str(error)
-            }
-            run.completed_at = datetime.now(timezone.utc)
-
-            create_event(
-                db,
-                EventCreate(
-                    agent_run_id=run.id,
-                    event_type="workflow_failed",
-                    description=(
-                        f"Agent workflow failed: {str(error)}"
-                    ),
-                    event_data={
-                        "error": str(error)
-                    },
-                ),
-            )
-
-        if task:
-            task.status = "failed"
+        for run in db.query(AgentRun).filter(
+            AgentRun.status.in_(("running", "publishing"))
+        ):
+            if run.status == "publishing":
+                run.status = "awaiting_approval"
+            else:
+                run.status = run.task.status = "failed"
+                run.output_data = {
+                    "final_response": "The backend restarted while this task "
+                    "was running. Start it again.",
+                }
+                run.completed_at = datetime.now(timezone.utc)
 
     try:
         execute_db_operation(operation)
-
-    except Exception as db_error:
-        print(
-            "CRITICAL: Could not save workflow failure "
-            f"to database: {db_error}"
-        )
-
-
-# --------------------------------------------------
-# SANDBOX CLEANUP
-# --------------------------------------------------
-
-def cleanup_sandbox(sandbox_id):
-
-    if not sandbox_id:
-        return
-
-    try:
-
-        SandboxManager().terminate_sandbox(sandbox_id)
-
-        print(
-            f"Sandbox {sandbox_id} terminated successfully."
-        )
-
     except Exception as exc:
-
-        print(
-            f"Sandbox cleanup warning: {exc}"
-        )
+        print(f"Could not recover interrupted runs: {exc}")
 
 
 # --------------------------------------------------
@@ -308,61 +194,49 @@ def cleanup_sandbox(sandbox_id):
 # --------------------------------------------------
 
 def run_agent_task(task_id: int, run_id: int):
-
+    emit = event_writer(run_id)
     sandbox_id = None
 
     try:
+        state, token = mark_workflow_started(task_id, run_id)
+        sandbox_id = state["sandbox_id"]
+        emit("workflow_started", "Task started.")
 
-        # ------------------------------------------
-        # STEP 1: Read task data and close DB session
-        # ------------------------------------------
+        final = build_graph().invoke(state, config={
+            "recursion_limit": 60,
+            # The token stays here. It is never part of the saved state.
+            "configurable": {"emit": emit, "access_token": token},
+        })
 
-        initial_state = mark_workflow_started(
-            task_id,
-            run_id,
-        )
+        result = final["result"]
+        finish_run(task_id, run_id, result["outcome"], result)
+        emit(f"workflow_{result['outcome']}", result["final_response"])
 
-        # ------------------------------------------
-        # STEP 2: Execute LangGraph WITHOUT DB session
-        # ------------------------------------------
-
-        graph = build_graph()
-
-        result = graph.invoke(initial_state)
-
-        sandbox_id = result.get("sandbox_id")
-
-        # ------------------------------------------
-        # STEP 3: Save result using a fresh DB session
-        # ------------------------------------------
-
-        save_workflow_result(
-            task_id,
-            run_id,
-            result,
-        )
-
-        print(
-            f"Workflow for task {task_id} finished. "
-            f"Status: {result.get('final_response', 'Finished')}"
-        )
+    except TaskStopped:
+        _stop_requests.discard(run_id)
+        finish_run(task_id, run_id, "stopped", {
+            "final_response": "You stopped this task. Nothing was published.",
+        })
+        emit("workflow_stopped", "Stopped.")
 
     except Exception as exc:
+        print(f"Workflow error for task {task_id}: {exc}")
+        message = str(exc)[:2000]
 
-        print(
-            f"Workflow error for task {task_id}: {exc}"
-        )
+        try:
+            finish_run(task_id, run_id, "failed", {
+                "error": message,
+                "final_response": f"The task stopped with an error: {message}",
+            })
+        except Exception as db_error:
+            print(f"CRITICAL: could not save the failure: {db_error}")
 
-        mark_workflow_failed(
-            task_id,
-            run_id,
-            exc,
-        )
+        emit("workflow_failed", message)
 
     finally:
-
-        # ------------------------------------------
-        # STEP 4: Clean up Docker sandbox
-        # ------------------------------------------
-
-        cleanup_sandbox(sandbox_id)
+        _stop_requests.discard(run_id)
+        if sandbox_id:
+            try:
+                get_sandbox_manager().terminate_sandbox(sandbox_id)
+            except Exception as exc:
+                print(f"Sandbox cleanup warning: {exc}")

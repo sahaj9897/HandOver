@@ -1,0 +1,1168 @@
+diff --git a/backend/app/agents/llm.py b/backend/app/agents/llm.py
+index 5bfe1a1..948ef20 100644
+--- a/backend/app/agents/llm.py
++++ b/backend/app/agents/llm.py
+@@ -18,7 +18,11 @@ class RequestTooLarge(RuntimeError):
+ 
+ 
+ class InvalidToolCall(RuntimeError):
+-    """The model wrote a tool call that the provider could not parse."""
++    """The provider refused the model's tool call."""
++
++    def __init__(self, text, generation=None):
++        super().__init__(text)
++        self.generation = generation  # What the model wanted to call.
+ 
+ 
+ def get_llm():
+@@ -69,6 +73,14 @@ def _error_details(exc):
+     return status, code, headers
+ 
+ 
++def _failed_generation(exc):
++    body = getattr(exc, "body", None)
++    if not isinstance(body, dict):
++        return None
++    error = body.get("error", body)
++    return error.get("failed_generation") if isinstance(error, dict) else None
++
++
+ def call_model(llm, messages, emit=None, max_attempts=8):
+     """Call the model. Wait for per-minute limits, explain daily ones."""
+ 
+@@ -85,7 +97,9 @@ def call_model(llm, messages, emit=None, max_attempts=8):
+                 raise RequestTooLarge(text) from exc
+ 
+             if code == "tool_use_failed" or "tool_use_failed" in lowered:
+-                raise InvalidToolCall(text[:600]) from exc
++                raise InvalidToolCall(
++                    text[:600], _failed_generation(exc)
++                ) from exc
+ 
+             rate_limited = status == 429 or "rate limit" in lowered
+ 
+diff --git a/backend/app/agents/loop.py b/backend/app/agents/loop.py
+index c88c0f3..53dc1b4 100644
+--- a/backend/app/agents/loop.py
++++ b/backend/app/agents/loop.py
+@@ -13,6 +13,7 @@ from langchain_core.messages import (
+ )
+ 
+ from app.agents.llm import InvalidToolCall, RequestTooLarge, call_model
++from app.agents.toolcalls import match_arguments, match_name, rescue
+ from app.core.config import settings
+ 
+ REMOVED = "[Old output removed to save space. Call the tool again if needed.]"
+@@ -25,6 +26,8 @@ class Tool:
+     parameters: dict[str, Any]
+     run: Callable[..., str]
+     required: tuple[str, ...] = ()
++    # Understood when the model uses it, but not offered.
++    hidden: bool = False
+ 
+     def schema(self):
+         # Models often send null for a value they leave out. Allow it, or
+@@ -124,50 +127,39 @@ def run_loop(llm, system, user, tools, finish, max_steps, emit, agent):
+     Run one agent. Returns the result of a finish tool, or None when it used
+     all its steps. "finish" is one tool or a list. The first is the normal one.
+ 
+-    Only answers that the model really gave count as steps. Calls that the
+-    provider refused have their own, smaller limit.
++    Nothing the model clearly meant is thrown away: a call with other names,
++    or one that the provider refused, is repaired and run.
+     """
+ 
+     finishes = finish if isinstance(finish, list) else [finish]
+     main = finishes[0]
+     by_name = {tool.name: tool for tool in [*tools, *finishes]}
+     ends = {tool.name for tool in finishes}
+-    editing = any(tool.name == "edit_file" for tool in tools)
++    edit_names = {"edit_file", "create_file", "delete_file", "apply_patch"}
++    editing = "edit_file" in by_name
+ 
+-    def bind(some, **options):
+-        return llm.bind_tools([tool.schema() for tool in some], **options)
++    # The model always sees all its tools. Taking some away makes Groq
++    # refuse the call that the model wants to make.
++    schemas = [tool.schema() for tool in by_name.values() if not tool.hidden]
++    model = llm.bind_tools(schemas)
+ 
+-    everything = bind(by_name.values())
+-    overhead = len(system) + len(json.dumps(
+-        [tool.schema() for tool in by_name.values()]
+-    ))
++    overhead = len(system) + len(json.dumps(schemas))
+     budget = settings.AGENT_CONTEXT_CHARS
+     messages = [SystemMessage(system), HumanMessage(user)]
+     seen: dict[str, int] = {}
+-    step, refused, edits = 0, 0, 0
++    step, unusable, edits = 0, 0, 0
+ 
+     def problem(text):
+         emit("agent_problem", f"{agent}: {text}"[:500], {"agent": agent})
+ 
+-    while step < max_steps and refused < 8:
+-        left = max_steps - step
+-        model = everything
+-
+-        if left == 1:
+-            model = bind([main], tool_choice=main.name)
+-        elif editing and not edits and left <= max_steps // 2:
+-            # Enough reading. Only edits and the finish tools are left.
+-            model = bind([
+-                tool for tool in by_name.values()
+-                if tool.name in ends or tool.name in ("edit_file", "create_file",
+-                                                      "delete_file", "read_file")
+-            ])
++    # Two extra steps to finish, for a model that is still busy at the end.
++    while step < max_steps + 2 and unusable < 6:
+ 
+         try:
+             response = call_model(model, compact(messages, budget), emit)
+ 
+         except RequestTooLarge as exc:
+-            refused += 1
++            unusable += 1
+             limit = token_limit(str(exc))
+             # About 3.2 characters per token for code.
+             fits = int(
+@@ -179,25 +171,31 @@ def run_loop(llm, system, user, tools, finish, max_steps, emit, agent):
+             continue
+ 
+         except InvalidToolCall as exc:
+-            refused += 1
+-            problem(f"the model's tool call was refused. {exc}")
+-            messages.append(HumanMessage(
+-                "Your last tool call was refused. Check the names and types "
+-                f"of the arguments and try again. Error: {exc}"
+-            ))
+-            continue
++            response = rescue(exc.generation, by_name)
+ 
+-        messages.append(response)
++            if response is None:
++                unusable += 1
++                problem(f"the model's tool call could not be read. {exc}")
++                messages.append(HumanMessage(
++                    "Your last tool call could not be read. Use one of these "
++                    "tools: " + ", ".join(t["function"]["name"] for t in schemas)
++                ))
++                continue
++
++        # Arguments that were almost JSON.
+         broken = getattr(response, "invalid_tool_calls", None) or []
++        if broken and not response.tool_calls:
++            response = rescue(
++                {"name": broken[0]["name"], "arguments": broken[0]["args"]},
++                by_name,
++            ) or AIMessage("")
+ 
+-        for bad in broken:
+-            messages.append(ToolMessage(
+-                "Error: the arguments were not valid JSON. Try again.",
+-                tool_call_id=bad["id"] or "invalid",
+-            ))
++        if not response.tool_calls:
++            # Some models write the call as text.
++            response = rescue(str(response.content), by_name) or response
+ 
+         if not response.tool_calls:
+-            refused += 1
++            unusable += 1
+             reason = (getattr(response, "response_metadata", None) or {}).get(
+                 "finish_reason"
+             )
+@@ -205,24 +203,31 @@ def run_loop(llm, system, user, tools, finish, max_steps, emit, agent):
+                 "the answer was cut off at LLM_MAX_TOKENS."
+                 if reason == "length" else "the model did not call a tool."
+             )
+-            if not broken:
+-                messages.append(HumanMessage(
+-                    "Reply with one tool call only, and think briefly. When "
+-                    f"the work is done, call {main.name}."
+-                ))
++            messages += [
++                AIMessage(str(response.content)[:500] or "..."),
++                HumanMessage(
++                    "Answer with one tool call, and think briefly. When the "
++                    f"work is done, call {main.name}."
++                ),
++            ]
+             continue
+ 
+         step += 1
+-        result = None
++        unusable = 0
++        calls, outputs, result = [], [], None
+ 
+         for call in response.tool_calls:
+-            name = call["name"]
+-            args = {
+-                key: value for key, value in (call["args"] or {}).items()
+-                if value is not None
+-            }
++            name = match_name(call["name"], by_name)
+             tool = by_name.get(name)
+-            key = name + json.dumps(args, sort_keys=True, default=str)
++            args, unknown = match_arguments(
++                call["args"] or {},
++                tool.schema()["function"]["parameters"] if tool else {},
++            )
++            # History shows the correct form, so the model learns it.
++            calls.append({
++                "name": name or call["name"], "args": args, "id": call["id"],
++            })
++            key = f"{name}{json.dumps(args, sort_keys=True, default=str)}"
+             seen[key] = seen.get(key, 0) + 1
+ 
+             if tool and name not in ends:
+@@ -233,14 +238,20 @@ def run_loop(llm, system, user, tools, finish, max_steps, emit, agent):
+                 )
+ 
+             try:
++                missing = [
++                    item for item in (tool.required if tool else ())
++                    if item not in args
++                ]
+                 if tool is None:
+-                    output = f"Error: there is no tool named {name}."
++                    output = f"Error: there is no tool named {call['name']}."
++                elif missing:
++                    output = f"Error: {name} also needs {', '.join(missing)}."
+                 elif name in ends:
+                     result = tool.run(**args)
+                     output = "Done."
+                 else:
+                     output = str(tool.run(**args)) or "(no output)"
+-                    if name in ("edit_file", "create_file", "delete_file"):
++                    if name in edit_names:
+                         edits += not output.startswith("Error")
+ 
+             except FinishRejected as exc:
+@@ -251,21 +262,34 @@ def run_loop(llm, system, user, tools, finish, max_steps, emit, agent):
+                 output = f"Error: {exc}"
+ 
+             if output.startswith(("Error", "Not finished")):
+-                problem(f"{name}: {output}")
+-
++                problem(f"{name or call['name']}: {output}")
++
++            hints = []
++            if unknown:
++                hints.append(
++                    f"{name} has no {', '.join(unknown)}. It takes "
++                    + ", ".join(tool.parameters) + "."
++                    if tool else ""
++                )
+             if seen[key] > 1 and name not in ends and name != "run_command":
+-                output += (
+-                    f"\n[You made this exact call {seen[key]} times. "
+-                    "Do something different now.]"
++                hints.append(
++                    f"You made this exact call {seen[key]} times. Do "
++                    "something different now."
+                 )
+-
+             if editing and not edits and step >= 3 and name not in ends:
+-                output += (
+-                    f"\n[{max_steps - step} steps left and nothing is edited "
+-                    "yet. If you have seen the code, call edit_file now.]"
++                hints.append(
++                    "Nothing is edited yet. If you have seen the code, call "
++                    "edit_file now."
+                 )
++            if step >= max_steps - 1 and name not in ends:
++                hints.append(f"You are almost out of steps. Call {main.name}.")
++
++            outputs.append(ToolMessage(
++                "\n".join([output, *(f"[{hint}]" for hint in hints if hint)]),
++                tool_call_id=call["id"],
++            ))
+ 
+-            messages.append(ToolMessage(output, tool_call_id=call["id"]))
++        messages += [AIMessage("", tool_calls=calls), *outputs]
+ 
+         if result is not None:
+             return result
+@@ -274,7 +298,10 @@ def run_loop(llm, system, user, tools, finish, max_steps, emit, agent):
+ 
+ 
+ def describe(args) -> str:
+-    for key in ("path", "query", "command", "name"):
++    if args.get("path"):
++        lines = [str(args[k]) for k in ("line_start", "line_end") if args.get(k)]
++        return str(args["path"])[:120] + (f" lines {'-'.join(lines)}" if lines else "")
++    for key in ("query", "command", "name"):
+         if args.get(key):
+             return str(args[key]).replace("\n", " ")[:120]
+     return ""
+diff --git a/backend/app/agents/nodes.py b/backend/app/agents/nodes.py
+index 45128bb..059e860 100644
+--- a/backend/app/agents/nodes.py
++++ b/backend/app/agents/nodes.py
+@@ -158,7 +158,7 @@ def planner_node(state: AgentState, config: RunnableConfig):
+             raise FinishRejected("The plan is empty.")
+         return {
+             "mode": mode, "plan": plan,
+-            "plan_files": [f for f in files or [] if isinstance(f, dict)][:6],
++            "plan_files": list(files or [])[:6],
+         }
+ 
+     feedback = state.get("user_feedback")
+@@ -170,7 +170,13 @@ def planner_node(state: AgentState, config: RunnableConfig):
+             f"{short(feedback, 2000)}\nPlan only what is still needed.\n\n"
+         )
+ 
+-    user += workspace.overview(f"{state['task']} {feedback or ''}")
++    workspace.focus_on(state["task"], feedback)
++    code = workspace.excerpts()
++    if code:
++        user += f"CODE THAT THE TASK MENTIONS:\n{code}\n\n"
++    user += workspace.overview(
++        f"{state['task']} {feedback or ''}", 2000 if code else 5000
++    )
+ 
+     result = run_loop(
+         get_llm(), PLANNER_PROMPT, user, workspace.read_tools(),
+@@ -179,15 +185,11 @@ def planner_node(state: AgentState, config: RunnableConfig):
+             {
+                 "mode": {**TEXT, "enum": ["change", "test", "blocked"]},
+                 "plan": TEXT,
+-                "files": {"type": "array", "items": {
+-                    "type": "object",
+-                    "properties": {
+-                        "path": TEXT,
+-                        "start_line": {"type": ["integer", "null"]},
+-                        "end_line": {"type": ["integer", "null"]},
+-                    },
+-                    "required": ["path"],
+-                }},
++                # Plain text is what models write most reliably.
++                "files": {
++                    "type": "array", "items": TEXT,
++                    "description": 'Places to change: "src/a.js:10-20"',
++                },
+             },
+             submit, ("mode", "plan"),
+         ),
+@@ -239,7 +241,11 @@ def coder_node(state: AgentState, config: RunnableConfig):
+         user += f"YOUR CHANGES SO FAR:\n{short(current, 4000)}\n\n"
+ 
+     # Show the code at once. This saves several searches.
+-    code = workspace.excerpts(state.get("plan_files", []))
++    workspace.focus_on(
++        state["task"], state["plan"], state.get("user_feedback"),
++        state.get("feedback"), places=state.get("plan_files") or [],
++    )
++    code = workspace.excerpts()
+     if code:
+         user += f"THE CODE, AS IT IS NOW:\n{code}"
+     elif not current.strip():
+@@ -302,7 +308,10 @@ def reviewer_node(state: AgentState, config: RunnableConfig):
+     notes = list(state.get("notes", []))
+ 
+     def submit(status, reason="", issues=None, **_):
+-        issues = [i for i in issues or [] if isinstance(i, dict)]
++        issues = [
++            i if isinstance(i, dict) else {"file": "", "problem": str(i)}
++            for i in issues or []
++        ]
+         if status == "rejected" and not issues:
+             raise FinishRejected("name the file and the problem in issues.")
+         return {
+diff --git a/backend/app/agents/prompts.py b/backend/app/agents/prompts.py
+index f3a907c..53ad091 100644
+--- a/backend/app/agents/prompts.py
++++ b/backend/app/agents/prompts.py
+@@ -18,8 +18,8 @@ mode is "blocked" when the code the task talks about is not in this repository,
+ or the task cannot be understood. Say in the plan what you looked for and what
+ you found instead.
+ 
+-In files, list each place to change, with its line numbers. The Coder sees
+-exactly that code, so be precise. Name real files and functions that you saw. Keep the plan short: what to
++In files, list each place to change as "path:first-last", for example
++"src/a.js:10-20". The Coder sees exactly that code. Name real files and functions that you saw. Keep the plan short: what to
+ change, where, and how to check it. Do not write the code.
+ """
+ 
+@@ -28,7 +28,7 @@ You are the Coder. Make the change with edit_file and create_file.
+ 
+ - The code you need is often already shown below. Then edit at once. Otherwise
+   read the lines first. old_text must occur once in the file.
+-- If an edit fails, do not repeat it. Read those lines and copy fewer of them.
++- If an edit fails, do not repeat it. The error says what to do.
+ - Make the smallest change that fully does the task. Keep the existing style.
+   Do not touch unrelated code, and do not weaken or delete tests to pass.
+ - Search for callers when you change a function's inputs or result.
+diff --git a/backend/app/agents/state.py b/backend/app/agents/state.py
+index 012576d..74ab017 100644
+--- a/backend/app/agents/state.py
++++ b/backend/app/agents/state.py
+@@ -19,7 +19,7 @@ class AgentState(TypedDict):
+ 
+     # Plan
+     mode: NotRequired[str]               # "change", "test" or "blocked"
+-    plan_files: NotRequired[list[dict[str, Any]]]
++    plan_files: NotRequired[list[Any]]
+     plan: NotRequired[str]
+ 
+     # Change
+diff --git a/backend/app/agents/toolcalls.py b/backend/app/agents/toolcalls.py
+new file mode 100644
+index 0000000..a42183a
+--- /dev/null
++++ b/backend/app/agents/toolcalls.py
+@@ -0,0 +1,207 @@
++"""
++Understand tool calls the way models really write them.
++
++Models are trained on other tools, so they use other names for the same thing:
++"repo_browser.open_file" with "line_start" instead of "read_file" with
++"start_line". Groq refuses a call that does not match exactly, but its error
++contains the whole call. This module repairs such calls.
++"""
++
++import json
++import re
++import uuid
++
++from langchain_core.messages import AIMessage
++
++TOOL_NAMES = {
++    "read_file": "open_file open read cat view view_file get_file show_file",
++    "search_code": "search grep find rg find_in_files search_files",
++    "list_files": "print_tree tree ls list list_dir list_directory",
++    "edit_file": "edit replace str_replace replace_in_file update_file "
++                 "modify_file replace_text",
++    "create_file": "create write_file write new_file add_file",
++    "delete_file": "delete remove remove_file rm",
++    "run_command": "exec shell bash run execute terminal run_shell",
++    "apply_patch": "patch apply_diff",
++    "finish_work": "finish done complete",
++    "submit_plan": "plan finish_plan finish done",
++    "submit_review": "review finish_review finish done",
++    "finish_testing": "finish done submit_tests",
++    "submit_diagnosis": "diagnosis finish done",
++}
++
++ARGUMENT_NAMES = {
++    "path": "file file_path filepath filename file_name target_file",
++    "line_start": "start_line start from from_line begin first_line offset",
++    "line_end": "end_line end to to_line last_line",
++    "line": "line_number at_line lineno",
++    "query": "pattern text q search search_term term keyword regex",
++    "old_text": "old old_string old_str search find original before target",
++    "new_text": "new new_string new_str replace replacement updated after",
++    "content": "contents text body file_content code new_text",
++    "command": "cmd script",
++    "directory": "workdir cwd dir working_directory",
++    "patch": "diff input content text",
++    "summary": "message text result description",
++    "reason": "message why explanation text",
++    "plan": "steps summary text description",
++    "cause": "root_cause problem",
++    "instructions": "fix solution steps",
++    "app": "application service",
++    "expect_status": "status expected_status status_code",
++    "expect_text": "expected_text contains expected",
++}
++
++
++def _known(text):
++    return text.split()
++
++
++def match_name(name, available):
++    """The tool the model meant, or None."""
++    if name in available:
++        return name
++
++    # "repo_browser.open_file", "functions.read_file<|channel|>commentary"
++    short = re.split(r"[.:/]", re.split(r"<\|", str(name))[0])[-1].strip()
++    short = re.sub(r"[-\s]+", "_", short).lower()
++
++    if short in available:
++        return short
++
++    return next(
++        (
++            ours for ours in available
++            if short in _known(TOOL_NAMES.get(ours, ""))
++        ),
++        None,
++    )
++
++
++def match_arguments(args, schema):
++    """Rename, convert and drop arguments. Returns (args, unknown names)."""
++    properties = schema.get("properties", {})
++    result, unknown = {}, []
++
++    for key, value in args.items():
++        if key in properties:
++            result[key] = value
++
++    for key, value in args.items():
++        if key in properties:
++            continue
++        ours = next(
++            (
++                name for name in properties
++                if name not in result
++                and key.lower() in _known(ARGUMENT_NAMES.get(name, ""))
++            ),
++            None,
++        )
++        if ours:
++            result[ours] = value
++        else:
++            unknown.append(key)
++
++    for key, value in list(result.items()):
++        kind = properties[key].get("type")
++        kinds = kind if isinstance(kind, list) else [kind]
++
++        if value is None:
++            del result[key]
++        elif "integer" in kinds:
++            number = re.search(r"-?\d+", str(value))
++            if number:
++                result[key] = int(number.group())
++            else:
++                del result[key]
++        elif "string" in kinds and not isinstance(value, str):
++            if key == "command" and isinstance(value, list):
++                # ["bash", "-lc", "npm test"]
++                shell = len(value) == 3 and str(value[1]).startswith("-")
++                value = value[2] if shell else " ".join(map(str, value))
++            elif isinstance(value, list) and all(
++                isinstance(item, str) for item in value
++            ):
++                value = "\n".join(value)
++            result[key] = value if isinstance(value, str) else json.dumps(value)
++        elif "array" in kinds and not isinstance(value, list):
++            result[key] = [value]
++
++    return result, unknown
++
++
++def _load(text):
++    """Read JSON, also when the model left something around it."""
++    try:
++        return json.loads(text, strict=False)
++    except (ValueError, TypeError):
++        pass
++    start, end = str(text).find("{"), str(text).rfind("}")
++    if start < 0 or end <= start:
++        return None
++    try:
++        return json.loads(text[start:end + 1], strict=False)
++    except ValueError:
++        return None
++
++
++def rescue(generation, available):
++    """Turn a refused call into a normal answer. None if it is unreadable."""
++    data = generation if isinstance(generation, dict) else _load(generation)
++    name, args = None, None
++
++    if isinstance(data, list) and data:
++        data = data[0]
++
++    if isinstance(data, dict):
++        function = data.get("function")
++        if isinstance(function, dict):
++            data = function
++        if isinstance(data.get("name"), str):
++            name = data["name"]
++            args = data.get("arguments", data.get("parameters", {}))
++            if isinstance(args, str):
++                args = _load(args)
++        else:
++            args = data
++
++    if name is None:
++        # "... to=functions.read_file <|message|>{...}"
++        found = re.search(r"(?:to=|<function=)([\w.]+)", str(generation))
++        name = found.group(1) if found else None
++
++    ours = match_name(name, available) if name else None
++
++    if ours is None or not isinstance(args, dict):
++        return None
++
++    return AIMessage("", tool_calls=[
++        {"name": ours, "args": args, "id": f"call_{uuid.uuid4().hex[:12]}"}
++    ])
++
++
++def parse_place(value):
++    """"src/a.js:10-20", {"path": ..., "line_start": 10} -> one place."""
++    if isinstance(value, dict):
++        place, _ = match_arguments(value, {"properties": {
++            "path": {"type": "string"},
++            "line_start": {"type": "integer"},
++            "line_end": {"type": "integer"},
++            "line": {"type": "integer"},
++        }})
++        if "line" in place:
++            place.setdefault("line_start", place.pop("line"))
++        return place if place.get("path") else None
++
++    found = re.match(
++        r"\s*`?([^\s:`(]+)`?(?:\D*?(\d+))?(?:\s*(?:-|\u2013|to|,)\s*(\d+))?",
++        str(value),
++    )
++    if not found:
++        return None
++    place = {"path": found.group(1)}
++    if found.group(2):
++        place["line_start"] = int(found.group(2))
++        place["line_end"] = int(found.group(3) or found.group(2))
++    return place
+diff --git a/backend/app/agents/tools.py b/backend/app/agents/tools.py
+index 4b0cc03..ec1438e 100644
+--- a/backend/app/agents/tools.py
++++ b/backend/app/agents/tools.py
+@@ -4,6 +4,7 @@ import re
+ import shlex
+ 
+ from app.agents.loop import Tool
++from app.agents.toolcalls import parse_place
+ from app.sandbox.git_workspace import GitWorkspace
+ from app.sandbox.patch_applier import validate_relative_path
+ from app.sandbox.patch_executor import (
+@@ -14,7 +15,7 @@ from app.sandbox.patch_executor import (
+ from app.sandbox.verifier import check_syntax, run_in
+ 
+ MAX_READ_LINES = 220
+-MAX_OUTPUT = 6000
++MAX_OUTPUT = 5000
+ 
+ HIDE = " ".join(
+     shlex.quote(f":(exclude,glob)**/{name}")
+@@ -34,6 +35,10 @@ class Workspace:
+         self.manager = manager
+         self.sandbox_id = sandbox_id
+         self.repo = GitWorkspace(manager, sandbox_id)
++        # path -> the lines that matter for this task. See focus_on().
++        self.focus: dict[str, list[tuple[int, int]]] = {}
++        # path -> single lines that the task or the plan named.
++        self.targets: dict[str, set[int]] = {}
+ 
+     # ---------------- exploring ----------------
+ 
+@@ -50,7 +55,11 @@ class Workspace:
+         return "\n".join(shown) + more or "No files here."
+ 
+     def search_code(self, query, path="", **_):
+-        target = shlex.quote(path.strip() or ".")
++        path = path.strip().removeprefix("./").strip("/") or "."
++        # A file name as the query: the model wants to find that file.
++        if "/" in query and query.strip("./ ") in self.files():
++            return self.read_file(query.strip("./ "))
++        target = shlex.quote(path)
+         result = self.manager.execute_command(
+             self.sandbox_id,
+             f"git grep -n -I -i -F --untracked -e {shlex.quote(query)} "
+@@ -58,17 +67,35 @@ class Workspace:
+         )
+         return result["output"].strip() or f"No matches for {query!r}."
+ 
+-    def read_file(self, path, start_line=1, end_line=None, **_):
++    def find_path(self, path) -> str:
++        """Accept "Login.jsx" or "./src/Login.jsx" when it is clear."""
++        path = str(path).strip().replace("\\", "/").removeprefix("./")
++        path = path.removeprefix("/workspace/").strip("/")
++        files = self.files()
++        if path in files:
++            return path
++        same = [f for f in files if f.endswith("/" + path)]
++        return same[0] if len(same) == 1 else path
++
++    def read_file(self, path, line_start=None, line_end=None, **_):
++        path = self.find_path(path)
+         content = _inspect_workspace_file(self.manager, self.sandbox_id, path)
+ 
+         if content is None:
+             return f"Error: {path} does not exist."
+ 
+         lines = content.splitlines()
+-        start = max(1, int(start_line or 1))
++
++        if not line_start and len(content) > MAX_OUTPUT and path in self.focus:
++            # A long file without a range: show the parts about the task.
++            return "\n\n".join(
++                self.read_file(path, *place) for place in self.focus[path]
++            )[:MAX_OUTPUT + 1500]
++
++        start = min(max(1, line_start or 1), max(1, len(lines)))
+         end = min(
+             len(lines),
+-            int(end_line or start + MAX_READ_LINES - 1),
++            max(start, line_end or start + MAX_READ_LINES - 1),
+             start + MAX_READ_LINES - 1,
+         )
+         output, size, last = [], 0, start - 1
+@@ -88,22 +115,87 @@ class Workspace:
+         )
+         return "\n".join(output) + note
+ 
+-    def excerpts(self, places, limit=6000) -> str:
+-        """The code that the Planner pointed at, ready for the Coder."""
+-        parts, size = [], 0
+-        for place in places:
++    def focus_on(self, *texts, places=()):
++        """
++        Find the code that the task and the plan talk about, without an LLM:
++        file names, line numbers and quoted text.
++        """
++        text = "\n".join(filter(None, texts))
++        files = self.files()
++        found: dict[str, list[tuple[int, int]]] = {}
++
++        for item in places:
++            place = parse_place(item)
++            if place:
++                path = self.find_path(place["path"])
++                if path in files:
++                    rows = found.setdefault(path, [])
++                    if place.get("line_start"):
++                        first = place["line_start"]
++                        rows.append((first, place.get("line_end") or first))
++
++        for word in re.findall(r"[\w@.\-/\\]*\w\.\w{1,5}\b", text):
++            path = self.find_path(word)
++            if path in files:
++                found.setdefault(path, [])
++
++        numbers = [int(n) for n in re.findall(r"\blines? (?:around )?~?(\d+)", text)]
++        quoted = [
++            q for q in re.findall(r"[\"'`\u201c]([^\"'`\u201c\u201d\n]{2,80})[\"'`\u201d]", text)
++            if q not in files
++        ]
++
++        self.focus, self.targets = {}, {}
++        for path, rows in list(found.items())[:5]:
+             try:
+-                start = max(1, int(place.get("start_line") or 1) - 15)
+-                end = place.get("end_line")
+-                text = self.read_file(
+-                    place["path"], start, int(end) + 15 if end else start + 80
++                content = _inspect_workspace_file(
++                    self.manager, self.sandbox_id, path
+                 )
+-            except Exception:
+-                continue  # A wrong path from the Planner is not a problem.
+-            if text.startswith("Error") or size + len(text) > limit and parts:
++            except (ValueError, RuntimeError):
++                continue  # A protected or binary file.
++            if content is None:
+                 continue
+-            parts.append(f"{place['path']}\n{text[:limit]}")
+-            size += len(text)
++            lines = content.splitlines()
++            rows = [row for row in rows if row[0] <= len(lines)]
++            if len(found) == 1:
++                rows += [(n, n) for n in numbers if n <= len(lines)]
++            self.targets[path] = {a for a, b in rows if a == b}
++            for phrase in quoted:
++                hits = [
++                    i for i, line in enumerate(lines, 1)
++                    if phrase.lower() in line.lower()
++                ]
++                rows += [(i, i) for i in hits[:4]]
++            self.focus[path] = self._windows(rows, len(lines))
++        return self.focus
++
++    @staticmethod
++    def _windows(rows, length, around=12):
++        """Join rows that are near each other into ranges to show."""
++        result = []
++        for first, last in sorted(rows):
++            first, last = max(1, first - around), min(length, last + around)
++            if result and first <= result[-1][1] + 1:
++                result[-1] = (result[-1][0], max(last, result[-1][1]))
++            else:
++                result.append((first, last))
++        return result[:4] or [(1, min(length, 120))]
++
++    def excerpts(self, limit=5000) -> str:
++        """The code in focus, with line numbers, ready for a prompt."""
++        parts, size = [], 0
++        for path, windows in self.focus.items():
++            content = _inspect_workspace_file(
++                self.manager, self.sandbox_id, path
++            ) or ""
++            if len(content) < 3500:
++                windows = [(1, MAX_READ_LINES)]
++            for window in windows:
++                text = f"=== {path} ===\n{self.read_file(path, *window)}"
++                if size + len(text) > limit and parts:
++                    return "\n\n".join(parts)
++                parts.append(text[:limit])
++                size += len(text)
+         return "\n\n".join(parts)
+ 
+     # ---------------- editing ----------------
+@@ -127,7 +219,42 @@ class Workspace:
+ 
+         return message
+ 
+-    def edit_file(self, path, old_text, new_text, **_):
++    def edit_file(self, path, old_text, new_text, line=None, **_):
++        path = self.find_path(path)
++        content = _inspect_workspace_file(self.manager, self.sandbox_id, path)
++
++        if content is None:
++            raise ValueError(f"{path} does not exist. Use create_file.")
++
++        if old_text == new_text:
++            raise ValueError("old_text and new_text are the same.")
++
++        # Short text such as "Sign In" is often in a file more than once.
++        # Use the line the model names, or let it choose.
++        plain = content.replace("\r\n", "\n")
++        count = plain.count(old_text) if old_text else 0
++
++        if count > 1:
++            rows, at = [], -1
++            for _ in range(count):
++                at = plain.index(old_text, at + 1)
++                rows.append(plain.count("\n", 0, at) + 1)
++            row = self._choose_row(path, rows, line)
++
++            if row is None:
++                lines = plain.split("\n")
++                shown = "\n".join(
++                    f"line {r}: {lines[r - 1].strip()[:140]}"
++                    for r in rows[:8]
++                )
++                raise ValueError(
++                    f"old_text is in {path} {count} times:\n{shown}\n"
++                    "Call edit_file again and add line with the right number."
++                )
++
++            # Replace the whole lines, with lines around them if needed.
++            old_text, new_text = self._widen(plain, old_text, new_text, row)
++
+         try:
+             return self._apply({
+                 "path": path,
+@@ -136,9 +263,72 @@ class Workspace:
+             })
+         except ValueError as exc:
+             if "matched 0 times" in str(exc):
+-                raise ValueError(f"{exc}\n{self._hint(path, old_text)}") from exc
++                if new_text and new_text in plain:
++                    return (
++                        f"{path} already contains new_text. This edit is "
++                        "done. Go on, or finish."
++                    )
++                raise ValueError(
++                    f"old_text is not in {path}.\n{self._hint(path, old_text)}"
++                ) from exc
+             raise
+ 
++    def _choose_row(self, path, rows, line):
++        """Which of several places is meant? None if that is not clear."""
++        if line:
++            distances = sorted((abs(row - line), row) for row in rows)
++            if distances[0][0] <= 5 and distances[0][0] < distances[1][0]:
++                return distances[0][1]
++            return None
++        # The plan or the task named one of these lines.
++        named = [row for row in rows if row in self.targets.get(path, ())]
++        return named[0] if len(named) == 1 else None
++
++    @staticmethod
++    def _widen(text, old_text, new_text, row):
++        """Add neighbouring lines until the text occurs only once."""
++        lines = text.split("\n")
++        first, last = row - 1, row - 1 + old_text.count("\n")
++        before = "\n".join(lines[first:last + 1])
++        after = before.replace(old_text, new_text, 1)
++
++        while text.count(before) > 1 and (first > 0 or last < len(lines) - 1):
++            if first > 0:
++                first -= 1
++                before = lines[first] + "\n" + before
++                after = lines[first] + "\n" + after
++            if last < len(lines) - 1:
++                last += 1
++                before += "\n" + lines[last]
++                after += "\n" + lines[last]
++        return before, after
++
++    def apply_patch(self, patch, **_):
++        """The "*** Begin Patch" format that OpenAI's models know."""
++        done = []
++        parts = re.split(r"^\*\*\* (Update|Add|Delete) File: (.+)$", patch, flags=re.M)
++
++        for kind, path, body in zip(parts[1::3], parts[2::3], parts[3::3]):
++            path = path.strip()
++            body = body.split("*** End Patch")[0].strip("\n")
++            if kind == "Add":
++                done.append(self.create_file(path, "\n".join(
++                    line[1:] for line in body.split("\n") if line[:1] == "+"
++                ) + "\n"))
++            elif kind == "Delete":
++                done.append(self.delete_file(path, "patch"))
++            else:
++                for hunk in re.split(r"^@@.*$\n?", body, flags=re.M):
++                    rows = [r for r in hunk.split("\n") if not r.startswith("***")]
++                    old = "\n".join(r[1:] for r in rows if r[:1] != "+").strip("\n")
++                    new = "\n".join(r[1:] for r in rows if r[:1] != "-").strip("\n")
++                    if old != new:
++                        done.append(self.edit_file(path, old, new))
++
++        if not done:
++            raise ValueError("The patch could not be read. Use edit_file.")
++        return "\n".join(done)
++
+     def _hint(self, path, old_text):
+         """Show where the text probably is, to save the model a step."""
+         content = _inspect_workspace_file(self.manager, self.sandbox_id, path)
+@@ -154,12 +344,13 @@ class Workspace:
+         return "None of those lines are in the file. Read the file first."
+ 
+     def create_file(self, path, content, **_):
++        path = path.strip().removeprefix("./").removeprefix("/workspace/")
+         return self._apply(
+             {"path": path, "operation": "create", "content": content}
+         )
+ 
+     def delete_file(self, path, reason="", **_):
+-        path = validate_relative_path(path)
++        path = validate_relative_path(self.find_path(path))
+         if _inspect_workspace_file(self.manager, self.sandbox_id, path) is None:
+             return f"Error: {path} does not exist."
+         _remove_created_file(self.manager, self.sandbox_id, path)
+@@ -186,9 +377,9 @@ class Workspace:
+             ),
+             Tool(
+                 "read_file",
+-                "Read a file, or part of it. The 'N| ' prefix is the line "
++                "Read lines line_start to line_end of a file. The 'N| ' prefix is the line "
+                 "number and is not part of the file.",
+-                {"path": TEXT, "start_line": NUMBER, "end_line": NUMBER},
++                {"path": TEXT, "line_start": NUMBER, "line_end": NUMBER},
+                 self.read_file, ("path",),
+             ),
+             Tool(
+@@ -212,8 +403,10 @@ class Workspace:
+                 "edit_file",
+                 "Replace one piece of text. Copy old_text from the file, "
+                 "without line numbers. It must occur once. Keep it short: "
+-                "only the lines that change.",
+-                {"path": TEXT, "old_text": TEXT, "new_text": TEXT},
++                "only the lines that change. Add line, the line number, if "
++                "the text is in the file more than once.",
++                {"path": TEXT, "old_text": TEXT, "new_text": TEXT,
++                 "line": NUMBER},
+                 self.edit_file, ("path", "old_text", "new_text"),
+             ),
+             Tool(
+@@ -226,6 +419,10 @@ class Workspace:
+                 {"path": TEXT, "reason": TEXT},
+                 self.delete_file, ("path", "reason"),
+             ),
++            Tool(
++                "apply_patch", "", {"patch": TEXT}, self.apply_patch,
++                ("patch",), hidden=True,
++            ),
+             self.command_tool(),
+         ]
+ 
+diff --git a/backend/check_groq.py b/backend/check_groq.py
+new file mode 100644
+index 0000000..e029290
+--- /dev/null
++++ b/backend/check_groq.py
+@@ -0,0 +1,93 @@
++"""
++Check that the real LLM works with HandOver's tools.
++
++    python check_groq.py
++
++Uses a few requests. Needs no Docker and changes none of your files.
++"""
++
++from app.agents.llm import get_llm
++from app.agents.loop import FinishRejected, Tool, run_loop
++from app.agents.prompts import CODER_PROMPT
++from app.agents.tools import Workspace
++from app.core.config import settings
++from app.sandbox.patch_applier import apply_file_change
++
++PATH = "src/Login.jsx"
++START = """export default function Login() {
++  return (
++    <form>
++      <h2 className="title">
++        Sign In
++      </h2>
++      <button type="submit">Sign In</button>
++    </form>
++  );
++}
++"""
++WANTED = START.replace("        Sign In\n", "        Welcome back\n")
++
++
++def main():
++    file = {"text": START}
++    space = Workspace(None, None)
++    space.targets = {PATH: {5}}
++
++    def read(**_):
++        return "\n".join(
++            f"{i}| {line}" for i, line in enumerate(file["text"].split("\n"), 1)
++        )
++
++    def edit(path, old_text, new_text, line=None, **_):
++        rows = [
++            i for i, row in enumerate(file["text"].split("\n"), 1)
++            if old_text.strip() in row
++        ]
++        if file["text"].count(old_text) > 1:
++            row = space._choose_row(PATH, rows, line)
++            if row is None:
++                raise ValueError(f"old_text is on lines {rows}. Add line.")
++            old_text, new_text = space._widen(
++                file["text"], old_text, new_text, row
++            )
++        file["text"] = apply_file_change({
++            "path": PATH, "operation": "patch",
++            "patches": [{"old_text": old_text, "new_text": new_text}],
++        }, file["text"])["content"]
++        return f"{PATH} modified."
++
++    def finish(summary="", **_):
++        if file["text"] == START:
++            raise FinishRejected("you have not changed any file.")
++        return {"summary": summary}
++
++    # The real tool descriptions, with an in-memory file behind them.
++    tools = space.read_tools() + space.edit_tools()
++    for tool in tools:
++        tool.run = edit if tool.name == "edit_file" else read
++
++    print(f"Model: {settings.LLM_MODEL}")
++    result = run_loop(
++        get_llm(), CODER_PROMPT,
++        f'TASK:\nIn {PATH}, change the main heading from "Sign In" to '
++        '"Welcome back". Do not change the button.\n\n'
++        f"THE CODE, AS IT IS NOW:\n=== {PATH} ===\n{read()}",
++        tools, Tool("finish_work", "Finish.", {"summary": {"type": "string"}},
++                    finish, ("summary",)),
++        6, lambda kind, text, data=None: print(f"  {text}"), "Coder",
++    )
++
++    if file["text"] == WANTED:
++        print("\nOK: your model works with HandOver. Start a real task.")
++        if not result:
++            print("(It made the right edit but did not call finish.)")
++    else:
++        print("\nNOT OK: send this whole output. The file became:\n")
++        print(file["text"])
++
++
++if __name__ == "__main__":
++    try:
++        main()
++    except Exception as error:
++        print(f"\nNOT OK: {type(error).__name__}: {str(error)[:800]}")
+diff --git a/backend/tests/test_agents.py b/backend/tests/test_agents.py
+index 006c174..1ae9740 100644
+--- a/backend/tests/test_agents.py
++++ b/backend/tests/test_agents.py
+@@ -89,14 +89,14 @@ def run(model, finish=lambda **a: a, steps=5):
+     return run_loop(
+         model, "s", "u",
+         [Tool("look", "", {}, lambda **_: 1 / 0)],
+-        Tool("finish", "", {}, finish), steps, lambda *a: None, "Test",
++        Tool("finish", "", {"ok": {"type": "integer"}}, finish), steps, lambda *a: None, "Test",
+     )
+ 
+ 
+ def test_loop_survives_tool_errors_and_chat():
+     model = FakeModel(AIMessage("hello"), says("look"), says("nope"),
+-                      says("finish", ok=True))
+-    assert run(model) == {"ok": True}
++                      says("finish", ok=1))
++    assert run(model) == {"ok": 1}
+ 
+ 
+ def test_finish_can_be_refused():
+@@ -112,7 +112,7 @@ def test_finish_can_be_refused():
+ 
+ 
+ def test_loop_stops_at_its_step_limit():
+-    assert run(FakeModel(*[says("look")] * 3), steps=3) is None
++    assert run(FakeModel(*[says("look")] * 5), steps=3) is None
+     # Answers without a tool call have their own limit.
+     assert run(FakeModel(*[AIMessage("hm")] * 8), steps=3) is None
+ 
+@@ -189,3 +189,61 @@ def test_refused_calls_do_not_use_up_steps():
+     model = FakeModel(*[AIMessage("thinking...")] * 4, says("look"),
+                       says("finish", ok=1))
+     assert run(model, steps=3) == {"ok": 1}
++
++
++# ---------------- fixes from the second real Groq run ----------------
++
++from app.agents.toolcalls import match_arguments, match_name, parse_place, rescue
++from app.agents.tools import Workspace
++
++READ = {"properties": {
++    "path": {"type": "string"},
++    "line_start": {"type": ["integer", "null"]},
++    "line_end": {"type": ["integer", "null"]},
++}}
++
++
++def test_refused_call_from_groq_is_used():
++    # Copied from a real error message.
++    generation = (
++        '{"name": "repo_browser.open_file", "arguments": '
++        '{"path":"LMS/src/pages/Login.jsx","line_start":240,"line_end":270}}'
++    )
++    call = rescue(generation, {"read_file", "edit_file"}).tool_calls[0]
++    assert call["name"] == "read_file"
++    assert call["args"]["line_start"] == 240
++    assert rescue("no call here", {"read_file"}) is None
++    assert rescue('{"name": "launch_rocket", "arguments": {}}', {"read_file"}) is None
++
++
++def test_other_names_and_types_are_understood():
++    assert match_name("functions.search", {"search_code", "read_file"}) == "search_code"
++    assert match_name("read_file<|channel|>commentary", {"read_file"}) == "read_file"
++    args, unknown = match_arguments(
++        {"file_path": "a.js", "start_line": "5", "end": 9, "color": "red"}, READ)
++    assert args == {"path": "a.js", "line_start": 5, "line_end": 9}
++    assert unknown == ["color"]
++
++
++def test_places_in_any_form():
++    assert parse_place("src/a.js") == {"path": "src/a.js"}
++    assert parse_place("src/a.js:10-20") == {
++        "path": "src/a.js", "line_start": 10, "line_end": 20}
++    assert parse_place("src/a.js (line 7)") == {
++        "path": "src/a.js", "line_start": 7, "line_end": 7}
++    assert parse_place({"file": "a.js", "start_line": 3})["line_start"] == 3
++
++
++def test_repeated_text_uses_the_named_line():
++    space = Workspace.__new__(Workspace)
++    space.targets = {"a": {256}}
++    rows = [256, 259, 260]
++    assert space._choose_row("a", rows, 256) == 256
++    assert space._choose_row("a", rows, 261) == 260
++    assert space._choose_row("a", rows, None) == 256
++    assert space._choose_row("b", rows, None) is None
++    assert space._choose_row("a", rows, 20) is None
++    text = "\n".join(["x", "Sign In", "y", "Sign In", "y"])
++    old, new = Workspace._widen(text, "Sign In", "Hi", 4)
++    assert text.count(old) == 1
++    assert text.replace(old, new) == "x\nSign In\ny\nHi\ny"

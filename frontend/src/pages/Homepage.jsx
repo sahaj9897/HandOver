@@ -19,6 +19,8 @@ import {
     createProject,
     createTask,
 } from "../services/api";
+import TaskList from "./TaskList";
+import TaskDetail from "./TaskDetail";
 
 const GITHUB_API = "http://localhost:8000/api/github";
 
@@ -77,6 +79,9 @@ export default function HandOver() {
     const [task, setTask] = useState("");
     const [started, setStarted] = useState(false);
     const [createdTask, setCreatedTask] = useState(null);
+
+    // What the main area shows: "new", "tasks", or one task's id.
+    const [view, setView] = useState("new");
 
     const latest = useRef(null);
 
@@ -261,6 +266,7 @@ export default function HandOver() {
             // 5. Only show success after the backend accepts the task.
             setCreatedTask(newTask);
             setStarted(true);
+            setView(newTask.id);
         } catch (err) {
             setError(err.message || "Unable to submit task.");
         } finally {
@@ -299,15 +305,22 @@ export default function HandOver() {
                 {NAV.map(([Icon, label], index) => (
                     <button
                         key={label}
-                        disabled={index > 0}
+                        disabled={index > 1}
+                        onClick={() => {
+                            if (index === 0 && view !== "new") {
+                                setStarted(false);
+                                setCreatedTask(null);
+                            }
+                            setView(index === 0 ? "new" : "tasks");
+                        }}
                         title={
-                            index > 0
+                            index > 1
                                 ? `${label} (coming soon)`
                                 : label
                         }
                         className="flex items-center gap-2.5 px-2.5 py-2 rounded-md text-sm"
                         style={
-                            index === 0
+                            index === (view === "new" ? 0 : 1)
                                 ? {
                                       background: "rgba(255,121,26,0.1)",
                                       boxShadow: "inset 2px 0 #FF791A",
@@ -317,7 +330,11 @@ export default function HandOver() {
                     >
                         <Icon
                             size={16}
-                            color={index === 0 ? "#FF791A" : "currentColor"}
+                            color={
+                                index === (view === "new" ? 0 : 1)
+                                    ? "#FF791A"
+                                    : "currentColor"
+                            }
                         />
                         <span>{label}</span>
                     </button>
@@ -372,7 +389,21 @@ export default function HandOver() {
                     </button>
                 </header>
 
-                <div className="max-w-5xl mx-auto p-5 md:p-8">
+                {view === "tasks" && <TaskList onOpen={setView} />}
+
+                {typeof view === "number" && (
+                    <TaskDetail
+                        key={view}
+                        taskId={view}
+                        connected={connected}
+                        onBack={() => setView("tasks")}
+                    />
+                )}
+
+                <div
+                    className="max-w-5xl mx-auto p-5 md:p-8"
+                    hidden={view !== "new"}
+                >
                     <h1 className="text-2xl font-semibold tracking-tight">
                         What should HandOver work on?
                     </h1>

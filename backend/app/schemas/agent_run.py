@@ -1,6 +1,6 @@
 
 from datetime import datetime
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, field_validator
 
 
 class AgentRunCreate(BaseModel):
@@ -20,3 +20,11 @@ class AgentRunResponse(BaseModel):
     completed_at: datetime | None
 
     model_config = ConfigDict(from_attributes=True)
+
+    @field_validator("input_data", "output_data")
+    @classmethod
+    def hide_private_keys(cls, value):
+        """Keys that start with "_" are for the backend only."""
+        if value is None:
+            return None
+        return {k: v for k, v in value.items() if not k.startswith("_")}

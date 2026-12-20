@@ -12,6 +12,7 @@ from typing import Any
 import docker
 from docker.errors import DockerException, NotFound
 
+from app.core.config import settings
 from app.sandbox.base import SandboxProvider
 
 
@@ -155,9 +156,9 @@ class DockerProvider(SandboxProvider):
                     command="sleep infinity",
                     detach=True,
                     name=container_name,
-                    mem_limit="512m",
+                    mem_limit=settings.SANDBOX_MEMORY,
                     cpu_period=100000,
-                    cpu_quota=50000,
+                    cpu_quota=int(settings.SANDBOX_CPUS * 100000),
                     network=network.name,
                      
                     volumes={

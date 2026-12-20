@@ -15,7 +15,11 @@ def get_install_command(project_info: dict[str, Any]) -> str | None:
         lockfile = project_info.get("lockfile")
 
         if lockfile == "package-lock.json":
-            install_command = "npm ci --no-audit --no-fund"
+            # npm ci stops when package.json and the lockfile disagree.
+            install_command = (
+                "(npm ci --no-audit --no-fund "
+                "|| npm install --no-audit --no-fund)"
+            )
         elif lockfile == "yarn.lock":
             install_command = "yarn install --non-interactive"
         elif lockfile == "pnpm-lock.yaml":

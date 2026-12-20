@@ -64,12 +64,12 @@ class DockerBrowserProvider:
             self.browsers.pop(sandbox_id, None)
             self.tokens.pop(sandbox_id, None)
 
-        network_name = f"handover-network-{safe_id}"
+        task_container = f"handover-task-{safe_id}"
         volume_name = f"handover-workspace-{safe_id}"
         container_name = f"handover-browser-{safe_id}"
 
         try:
-            network = self.client.networks.get(network_name)
+            self.client.containers.get(task_container)
             volume = self.client.volumes.get(volume_name)
             self.client.images.get(self.IMAGE)
         except NotFound as exc:
@@ -90,7 +90,10 @@ class DockerBrowserProvider:
                 environment={
                     "HANDOVER_BROWSER_TOKEN": token
                 },
-                network=network.name,
+                # Share the task container's network, so "localhost" in the
+                # browser is the sandbox. Frontends that call a hardcoded
+                # http://localhost:8000 then work as on a developer's PC.
+                network_mode=f"container:{task_container}",
                 volumes={
                     volume.name: {
                         "bind": "/workspace",

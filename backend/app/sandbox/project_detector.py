@@ -66,15 +66,15 @@ def detect_project(files: list[str]) -> dict[str, Any]:
             )
         )
 
-        framework = "react" if is_react else "node"
+        framework = "react" if is_react else (build_tool or "node")
 
         node_applications.append({
             "type": "node",
-            "framework": "react",
-            "build_tool": "vite",
-            "directory": ".",
+            "framework": framework,
+            "build_tool": build_tool,
+            "directory": directory,
             "package_manager": "npm",
-            "lockfile": None
+            "lockfile": lockfile,
         })
 
     # Find Python applications using their existing root-level conventions.

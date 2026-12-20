@@ -1,132 +1,82 @@
-from langgraph.graph import StateGraph, START, END
-
-from app.agents.state import AgentState
+from langgraph.graph import END, START, StateGraph
 
 from app.agents.nodes import (
-    prepare_workspace_node,
-    planner_node,
     coder_node,
-    reviewer_node,
-    executor_node,
-    tester_node,
     debugger_node,
     final_response_node,
+    planner_node,
+    prepare_workspace_node,
+    reviewer_node,
+    setup_project_node,
+    verify_node,
 )
+from app.agents.state import AgentState
+from app.core.config import settings
 
 
-# --------------------------------------------------
-# WORKSPACE ROUTER
-# --------------------------------------------------
-
-def workspace_router(state: AgentState):
-
-    if state.get("workspace_status") == "ready":
-        return "planner"
-
-    return "final"
+def after_workspace(state: AgentState):
+    return "planner" if state["workspace_status"] == "ready" else "final"
 
 
-# --------------------------------------------------
-# REVIEW ROUTER
-# --------------------------------------------------
+def after_planner(state: AgentState):
+    return "final" if state["mode"] == "blocked" else "setup_project"
 
-def review_router(state: AgentState):
 
-    if state.get("is_approved", False):
-        return "executor"
+def after_setup(state: AgentState):
+    return "coder" if state["mode"] == "change" else "verify"
 
-    if state.get("retry_count", 0) < state.get("max_retries", 2):
+
+def after_coder(state: AgentState):
+    return "reviewer" if state["has_changes"] else "final"
+
+
+def after_review(state: AgentState):
+    rejected = state["review"]["status"] == "rejected"
+    # The Coder gets one chance to answer the review. After that the change is
+    # still tested, and the user sees the open objections and decides.
+    return "coder" if rejected and state["review_round"] < 2 else "verify"
+
+
+def after_verify(state: AgentState):
+    if (
+        state["mode"] == "change"
+        and state["verification_status"] == "failed"
+        and state.get("retry_count", 0) < settings.AGENT_MAX_RETRIES
+    ):
         return "debugger"
-
     return "final"
 
 
-# --------------------------------------------------
-# TEST ROUTER
-# --------------------------------------------------
+def after_debugger(state: AgentState):
+    return "coder" if state["feedback"] else "verify"
 
-def test_router(state: AgentState):
-
-    # True = passed, None = nothing could be verified. Neither needs a retry.
-    if state.get("tests_passed") is not False:
-        return "final"
-
-    if state.get("retry_count", 0) < state.get("max_retries", 2):
-        return "debugger"
-
-    return "final"
-
-
-# --------------------------------------------------
-# BUILD GRAPH
-# --------------------------------------------------
 
 def build_graph(checkpointer=None):
+    graph = StateGraph(AgentState)
 
-    workflow = StateGraph(AgentState)
+    graph.add_node("prepare_workspace", prepare_workspace_node)
+    graph.add_node("planner", planner_node)
+    graph.add_node("setup_project", setup_project_node)
+    graph.add_node("coder", coder_node)
+    graph.add_node("reviewer", reviewer_node)
+    graph.add_node("verify", verify_node)
+    graph.add_node("debugger", debugger_node)
+    graph.add_node("final", final_response_node)
 
-    # Infrastructure preparation
-    workflow.add_node(
-        "prepare_workspace",
-        prepare_workspace_node,
+    graph.add_edge(START, "prepare_workspace")
+    graph.add_conditional_edges(
+        "prepare_workspace", after_workspace, ["planner", "final"]
     )
-
-    # AI agents
-    workflow.add_node("planner", planner_node)
-    workflow.add_node("coder", coder_node)
-    workflow.add_node("reviewer", reviewer_node)
-    workflow.add_node("executor", executor_node)
-    workflow.add_node("tester", tester_node)
-    workflow.add_node("debugger", debugger_node)
-    workflow.add_node("final", final_response_node)
-
-    # Initial flow
-    workflow.add_edge(
-        START,
-        "prepare_workspace",
+    graph.add_conditional_edges(
+        "planner", after_planner, ["setup_project", "final"]
     )
-
-    workflow.add_conditional_edges(
-        "prepare_workspace",
-        workspace_router,
-        {
-            "planner": "planner",
-            "final": "final",
-        },
+    graph.add_conditional_edges(
+        "setup_project", after_setup, ["coder", "verify"]
     )
+    graph.add_conditional_edges("coder", after_coder, ["reviewer", "final"])
+    graph.add_conditional_edges("reviewer", after_review, ["coder", "verify"])
+    graph.add_conditional_edges("verify", after_verify, ["debugger", "final"])
+    graph.add_conditional_edges("debugger", after_debugger, ["coder", "verify"])
+    graph.add_edge("final", END)
 
-    workflow.add_edge("planner", "coder")
-    workflow.add_edge("coder", "reviewer")
-
-    # Review decision
-    workflow.add_conditional_edges(
-        "reviewer",
-        review_router,
-        {
-            "executor": "executor",
-            "debugger": "debugger",
-            "final": "final",
-        },
-    )
-
-    # Execution and verification
-    workflow.add_edge("executor", "tester")
-
-    workflow.add_conditional_edges(
-        "tester",
-        test_router,
-        {
-            "debugger": "debugger",
-            "final": "final",
-        },
-    )
-
-    # Retry loop
-    workflow.add_edge("debugger", "coder")
-
-    # Cleanup and finish
-    workflow.add_edge("final", END)
-
-    return workflow.compile(
-        checkpointer=checkpointer
-    )
+    return graph.compile(checkpointer=checkpointer)

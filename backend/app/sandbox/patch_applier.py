@@ -39,7 +39,10 @@ def validate_relative_path(raw_path: Any) -> str:
     if (
         ".git" in lowered_parts
         or filename == ".env"
-        or filename.startswith(".env.")
+        or (
+            filename.startswith(".env.")
+            and filename not in {".env.example", ".env.sample"}
+        )
         or filename in {"id_rsa", "id_ed25519"}
         or filename.endswith((".pem", ".p12", ".pfx", ".key"))
     ):
@@ -62,6 +65,69 @@ def build_unified_diff(
             n=3,
         )
     )
+
+
+# Characters that models often write instead of the plain ones.
+LOOKALIKES = str.maketrans({
+    "\u00a0": " ", "\u202f": " ", "\u2009": " ", "\u2010": "-",
+    "\u2011": "-", "\u2013": "-", "\u2018": "'", "\u2019": "'",
+    "\u201c": '"', "\u201d": '"',
+})
+
+
+def _plain(line: str) -> str:
+    return " ".join(line.translate(LOOKALIKES).split())
+
+
+def _indent(line: str) -> str:
+    return line[: len(line) - len(line.lstrip())]
+
+
+def replace_similar(text: str, old_text: str, new_text: str) -> str | None:
+    """
+    Replace whole lines that are the same except for spaces or quote style.
+    Only when exactly one place fits. Returns None otherwise.
+    """
+    old = old_text.strip("\n").split("\n")
+    # The "12| " prefix comes from read_file and is not part of the file.
+    if all(re.match(r"\s*\d+\| ?", line) for line in old):
+        old = [re.sub(r"^\s*\d+\| ?", "", line) for line in old]
+        new_text = "\n".join(
+            re.sub(r"^\s*\d+\| ?", "", line) for line in new_text.split("\n")
+        )
+
+    wanted = [_plain(line) for line in old]
+    if not any(wanted):
+        return None
+
+    lines = text.split("\n")
+    plain = [_plain(line) for line in lines]
+    places = [
+        i for i in range(len(lines) - len(wanted) + 1)
+        if plain[i:i + len(wanted)] == wanted
+    ]
+    if len(places) != 1:
+        return None
+
+    start = places[0]
+    found = lines[start:start + len(old)]
+    unchanged = {}
+    indents = {}
+    for written, real in zip(old, found):
+        unchanged.setdefault(_plain(written), real)
+        if written.strip():
+            indents.setdefault(_indent(written), _indent(real))
+
+    result = []
+    for line in new_text.strip("\n").split("\n") if new_text.strip() else []:
+        if _plain(line) in unchanged and line.strip():
+            result.append(unchanged[_plain(line)])
+        elif _indent(line) in indents:
+            result.append(indents[_indent(line)] + line.lstrip())
+        else:
+            result.append(line)
+
+    return "\n".join(lines[:start] + result + lines[start + len(old):])
 
 
 def apply_file_change(
@@ -105,7 +171,12 @@ def apply_file_change(
         if len(patches) > MAX_PATCHES_PER_FILE:
             raise ValueError(f"Too many patch operations for {path}.")
 
-        updated = original
+        # Windows files use CRLF, but the model always writes LF.
+        # Match on LF, then write the file's own line endings back.
+        crlf = "\r\n" in original and (
+            original.count("\r\n") == original.count("\n")
+        )
+        updated = original.replace("\r\n", "\n") if crlf else original
 
         for index, item in enumerate(patches, start=1):
             if not isinstance(item, dict):
@@ -126,7 +197,17 @@ def apply_file_change(
                     f"Patch {index} for {path} needs string new_text."
                 )
 
+            if crlf:
+                old_text = old_text.replace("\r\n", "\n")
+                new_text = new_text.replace("\r\n", "\n")
+
             occurrences = updated.count(old_text)
+
+            if occurrences == 0:
+                similar = replace_similar(updated, old_text, new_text)
+                if similar is not None:
+                    updated = similar
+                    continue
 
             if occurrences != 1:
                 raise ValueError(
@@ -136,6 +217,9 @@ def apply_file_change(
                 )
 
             updated = updated.replace(old_text, new_text, 1)
+
+        if crlf:
+            updated = updated.replace("\n", "\r\n")
 
         original_for_diff = original
 

@@ -5,6 +5,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from app.api.routes import projects
 from app.api.routes import tasks
+from app.api.routes import reviews
 from app.api.routes import agent_runs
 from app.api.routes import messages
 from app.api.routes import events
@@ -32,6 +33,16 @@ app.include_router(agent_runs.router, prefix="/api")
 app.include_router(messages.router, prefix="/api")
 app.include_router(events.router, prefix="/api")
 app.include_router(github.router, prefix="/api")
+
+
+app.include_router(reviews.router, prefix="/api")
+
+
+@app.on_event("startup")
+def recover_interrupted_runs():
+    """A restart ends running tasks. Do not leave them as "running"."""
+    from app.services.agent_runner import recover_runs
+    recover_runs()
 
 
 @app.get("/")

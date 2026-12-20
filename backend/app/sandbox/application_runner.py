@@ -8,6 +8,45 @@ from app.sandbox.project_detector import detect_node_start_command
 from app.sandbox.verifier import PYTHON
 from typing import Any
 
+# Runs inside the sandbox. Any HTTP answer, even 404, means "ready".
+PROBE_SCRIPT = """
+import http.client, json, os, sys
+def group_alive(group):
+    # A finished process can stay as a zombie ("Z"). That is not alive.
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            fields = open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()
+        except OSError:
+            continue
+        if fields[2] == group and fields[0] not in "ZX":
+            return True
+    return False
+try:
+    alive = group_alive(open(sys.argv[1]).read().strip())
+except OSError:
+    alive = False
+ports = set()
+for name in ("/proc/net/tcp", "/proc/net/tcp6"):
+    try:
+        rows = open(name).read().splitlines()[1:]
+    except OSError:
+        continue
+    for row in rows:
+        parts = row.split()
+        if parts[3] == "0A":
+            ports.add(int(parts[1].split(":")[1], 16))
+answering = []
+for port in sorted(ports - {8765}):
+    try:
+        link = http.client.HTTPConnection("localhost", port, timeout=5)
+        link.request("GET", "/")
+        link.getresponse()
+        answering.append(port)
+    except Exception:
+        pass
+print(json.dumps({"alive": alive, "answering": answering}))
+"""
+
 
 class ApplicationRunner:
 
@@ -179,6 +218,8 @@ class ApplicationRunner:
             f"< /dev/null & echo $! > {pid_file}"
         )
 
+        ports_before = self._probe(sandbox_id)["answering"]
+
         launch_result = self.manager.execute_command(
             sandbox_id,
             launch_command,
@@ -190,36 +231,38 @@ class ApplicationRunner:
                 + launch_result.get("output", "")
             )
 
-        browser_url = f"http://{hostname}:{port}"
-
         deadline = time.monotonic() + timeout
+        started = time.monotonic()
 
         while time.monotonic() < deadline:
 
-            health_result = self.manager.execute_command(
-                sandbox_id,
-                (
-                    "python -c "
-                    f"\"import urllib.request; "
-                    f"urllib.request.urlopen("
-                    f"'http://127.0.0.1:{port}', timeout=3)\""
-                ),
-            )
+            probe = self._probe(sandbox_id, pid_file)
+            answering = probe["answering"]
+            new_ports = [p for p in answering if p not in ports_before]
 
-            if health_result.get("exit_code") == 0:
+            # Some apps ignore PORT. Accept another new port after a while.
+            found = port if port in new_ports else None
+            if found is None and new_ports and time.monotonic() - started > 6:
+                found = new_ports[0]
+
+            if found:
                 return {
                     "status": "running",
-                    "url": browser_url,
-                    "port": port,
+                    "url": f"http://localhost:{found}",
+                    "port": found,
                     "directory": directory,
                     "start_command": command,
+                    "log_file": log_file,
                 }
 
-            time.sleep(2)
+            if not probe["alive"]:
+                break
+
+            time.sleep(1.5)
 
         logs = self.manager.execute_command(
             sandbox_id,
-            f"cat {shlex.quote(log_file)} 2>/dev/null || true",
+            f"tail -c 3000 {shlex.quote(log_file)} 2>/dev/null || true",
         )
 
         raise RuntimeError(
@@ -227,11 +270,23 @@ class ApplicationRunner:
             f"Startup logs:\n{logs.get('output', '')}"
         )
 
+    def _probe(self, sandbox_id: str, pid_file: str = "") -> dict[str, Any]:
+        """Is the app's process alive, and which local ports answer HTTP?"""
+        result = self.manager.execute_command(
+            sandbox_id,
+            f"python -c {shlex.quote(PROBE_SCRIPT)} {shlex.quote(pid_file)}",
+        )
+        try:
+            return json.loads(result["output"])
+        except (ValueError, TypeError):
+            return {"alive": True, "answering": []}
+
     def start_multiple(
         self,
         sandbox_id: str,
         applications: list[dict[str, Any]],
-        timeout: int = 60,
+        timeout: int = 90,
+        ports: dict[str, int] | None = None,
     ):
         """
         Start multiple detected applications independently.
@@ -272,7 +327,12 @@ class ApplicationRunner:
             # default to 3000. Avoid assigning the same port twice.
             framework = application.get("framework")
 
-            if framework == "vite":
+            if (ports or {}).get(directory):
+                preferred_port = ports[directory]
+            elif (
+                application.get("build_tool") == "vite"
+                or '"vite"' in (package_json or "")
+            ):
                 preferred_port = 5173
             elif framework == "django":
                 preferred_port = 8000

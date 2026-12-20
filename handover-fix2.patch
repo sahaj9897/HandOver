@@ -1,0 +1,884 @@
+diff --git a/backend/.env.example b/backend/.env.example
+index 6700226..0efbfc1 100644
+--- a/backend/.env.example
++++ b/backend/.env.example
+@@ -7,7 +7,8 @@ GROQ_API_KEY=
+ 
+ # Raise these on a paid Groq plan for better results.
+ # LLM_MAX_TOKENS=2500
+-# AGENT_CONTEXT_CHARS=16000
++# LLM_REASONING_EFFORT=low
++# AGENT_CONTEXT_CHARS=12000
+ # AGENT_CODER_STEPS=16
+ # AGENT_MAX_RETRIES=2
+ 
+diff --git a/backend/app/agents/graph.py b/backend/app/agents/graph.py
+index 4b8f54a..bdaf16b 100644
+--- a/backend/app/agents/graph.py
++++ b/backend/app/agents/graph.py
+@@ -18,6 +18,10 @@ def after_workspace(state: AgentState):
+     return "planner" if state["workspace_status"] == "ready" else "final"
+ 
+ 
++def after_planner(state: AgentState):
++    return "final" if state["mode"] == "blocked" else "setup_project"
++
++
+ def after_setup(state: AgentState):
+     return "coder" if state["mode"] == "change" else "verify"
+ 
+@@ -63,7 +67,9 @@ def build_graph(checkpointer=None):
+     graph.add_conditional_edges(
+         "prepare_workspace", after_workspace, ["planner", "final"]
+     )
+-    graph.add_edge("planner", "setup_project")
++    graph.add_conditional_edges(
++        "planner", after_planner, ["setup_project", "final"]
++    )
+     graph.add_conditional_edges(
+         "setup_project", after_setup, ["coder", "verify"]
+     )
+diff --git a/backend/app/agents/llm.py b/backend/app/agents/llm.py
+index b1ca7bb..5bfe1a1 100644
+--- a/backend/app/agents/llm.py
++++ b/backend/app/agents/llm.py
+@@ -41,7 +41,14 @@ def get_llm():
+ 
+     os.environ[env_name] = api_key
+ 
++    extra = {}
++    if provider == "groq" and "gpt-oss" in settings.LLM_MODEL:
++        # Reasoning counts towards max_tokens. Too much of it cuts off the
++        # tool call and uses up the per-minute limit.
++        extra["reasoning_effort"] = settings.LLM_REASONING_EFFORT
++
+     return init_chat_model(
++        **extra,
+         model=settings.LLM_MODEL,
+         model_provider=provider,
+         temperature=settings.LLM_TEMPERATURE,
+@@ -108,4 +115,8 @@ def call_model(llm, messages, emit=None, max_attempts=8):
+             if emit and delay > 5:
+                 emit("llm_wait", f"Waiting {delay:.0f}s for the LLM rate limit.")
+ 
+-            time.sleep(delay)
++            # Short naps, so that Stop works during a long wait.
++            end = time.monotonic() + delay
++            while time.monotonic() < end:
++                getattr(emit, "check", lambda: None)()
++                time.sleep(min(1, max(0, end - time.monotonic())))
+diff --git a/backend/app/agents/loop.py b/backend/app/agents/loop.py
+index 0d7b591..c88c0f3 100644
+--- a/backend/app/agents/loop.py
++++ b/backend/app/agents/loop.py
+@@ -1,6 +1,7 @@
+ """The agent loop: the model calls tools until it calls its finish tool."""
+ 
+ import json
++import re
+ from dataclasses import dataclass
+ from typing import Any, Callable
+ 
+@@ -26,6 +27,13 @@ class Tool:
+     required: tuple[str, ...] = ()
+ 
+     def schema(self):
++        # Models often send null for a value they leave out. Allow it, or
++        # the provider refuses the whole answer.
++        properties = {
++            name: spec if name in self.required or "enum" in spec
++            else {**spec, "type": [spec["type"], "null"]}
++            for name, spec in self.parameters.items()
++        }
+         return {
+             "type": "function",
+             "function": {
+@@ -33,7 +41,7 @@ class Tool:
+                 "description": self.description,
+                 "parameters": {
+                     "type": "object",
+-                    "properties": self.parameters,
++                    "properties": properties,
+                     "required": list(self.required),
+                 },
+             },
+@@ -105,90 +113,135 @@ def compact(messages, budget: int):
+     return messages
+ 
+ 
++def token_limit(error: str) -> int | None:
++    """Groq writes the limit in its error: "Limit 8000, Requested 9200"."""
++    found = re.search(r"Limit:? (\d+)", error)
++    return int(found.group(1)) if found else None
++
++
+ def run_loop(llm, system, user, tools, finish, max_steps, emit, agent):
+     """
+-    Run one agent. Returns the arguments of its finish call, or None when
+-    it used all its steps without finishing.
++    Run one agent. Returns the result of a finish tool, or None when it used
++    all its steps. "finish" is one tool or a list. The first is the normal one.
++
++    Only answers that the model really gave count as steps. Calls that the
++    provider refused have their own, smaller limit.
+     """
+ 
+-    by_name = {tool.name: tool for tool in [*tools, finish]}
+-    schemas = [tool.schema() for tool in by_name.values()]
++    finishes = finish if isinstance(finish, list) else [finish]
++    main = finishes[0]
++    by_name = {tool.name: tool for tool in [*tools, *finishes]}
++    ends = {tool.name for tool in finishes}
++    editing = any(tool.name == "edit_file" for tool in tools)
+ 
+-    model = llm.bind_tools(schemas)
+-    last_model = llm.bind_tools([finish.schema()], tool_choice=finish.name)
++    def bind(some, **options):
++        return llm.bind_tools([tool.schema() for tool in some], **options)
+ 
++    everything = bind(by_name.values())
++    overhead = len(system) + len(json.dumps(
++        [tool.schema() for tool in by_name.values()]
++    ))
+     budget = settings.AGENT_CONTEXT_CHARS
+     messages = [SystemMessage(system), HumanMessage(user)]
+     seen: dict[str, int] = {}
++    step, refused, edits = 0, 0, 0
+ 
+-    for step in range(1, max_steps + 1):
+-        last = step == max_steps
++    def problem(text):
++        emit("agent_problem", f"{agent}: {text}"[:500], {"agent": agent})
+ 
+-        try:
+-            response = call_model(
+-                last_model if last else model,
+-                compact(messages, budget),
+-                emit,
+-            )
++    while step < max_steps and refused < 8:
++        left = max_steps - step
++        model = everything
++
++        if left == 1:
++            model = bind([main], tool_choice=main.name)
++        elif editing and not edits and left <= max_steps // 2:
++            # Enough reading. Only edits and the finish tools are left.
++            model = bind([
++                tool for tool in by_name.values()
++                if tool.name in ends or tool.name in ("edit_file", "create_file",
++                                                      "delete_file", "read_file")
++            ])
+ 
+-        except RequestTooLarge:
+-            budget = int(budget * 0.6)
+-            if budget < 3000:
++        try:
++            response = call_model(model, compact(messages, budget), emit)
++
++        except RequestTooLarge as exc:
++            refused += 1
++            limit = token_limit(str(exc))
++            # About 3.2 characters per token for code.
++            fits = int(
++                (limit - settings.LLM_MAX_TOKENS) * 3.2 - overhead
++            ) if limit else budget
++            budget = min(int(budget * 0.75), max(fits, 3000))
++            if budget < 2500:
+                 raise
+             continue
+ 
+         except InvalidToolCall as exc:
++            refused += 1
++            problem(f"the model's tool call was refused. {exc}")
+             messages.append(HumanMessage(
+-                "Your last tool call was not valid JSON for the tool. "
+-                f"Use smaller arguments and try again. Error: {exc}"
++                "Your last tool call was refused. Check the names and types "
++                f"of the arguments and try again. Error: {exc}"
+             ))
+             continue
+ 
+         messages.append(response)
++        broken = getattr(response, "invalid_tool_calls", None) or []
+ 
+-        for bad in getattr(response, "invalid_tool_calls", None) or []:
++        for bad in broken:
+             messages.append(ToolMessage(
+                 "Error: the arguments were not valid JSON. Try again.",
+                 tool_call_id=bad["id"] or "invalid",
+             ))
+ 
+         if not response.tool_calls:
+-            if not getattr(response, "invalid_tool_calls", None):
++            refused += 1
++            reason = (getattr(response, "response_metadata", None) or {}).get(
++                "finish_reason"
++            )
++            problem(
++                "the answer was cut off at LLM_MAX_TOKENS."
++                if reason == "length" else "the model did not call a tool."
++            )
++            if not broken:
+                 messages.append(HumanMessage(
+-                    "Reply with a tool call only. When the work is done, "
+-                    f"call {finish.name}."
++                    "Reply with one tool call only, and think briefly. When "
++                    f"the work is done, call {main.name}."
+                 ))
+             continue
+ 
++        step += 1
+         result = None
+ 
+         for call in response.tool_calls:
+-            name, args = call["name"], call["args"] or {}
++            name = call["name"]
++            args = {
++                key: value for key, value in (call["args"] or {}).items()
++                if value is not None
++            }
+             tool = by_name.get(name)
+             key = name + json.dumps(args, sort_keys=True, default=str)
+             seen[key] = seen.get(key, 0) + 1
+ 
++            if tool and name not in ends:
++                emit(
++                    "agent_step",
++                    f"{agent}: {name} {describe(args)}".strip(),
++                    {"agent": agent, "tool": name},
++                )
++
+             try:
+                 if tool is None:
+                     output = f"Error: there is no tool named {name}."
+-
+-                elif name == finish.name:
++                elif name in ends:
+                     result = tool.run(**args)
+                     output = "Done."
+-
+-                elif seen[key] > 2 and name != "run_command":
+-                    output = (
+-                        "You already made this exact call. Use what you "
+-                        "know, or do something different."
+-                    )
+-
+                 else:
+-                    emit(
+-                        "agent_step",
+-                        f"{agent}: {name} {describe(args)}".strip(),
+-                        {"agent": agent, "tool": name},
+-                    )
+-                    output = tool.run(**args)
++                    output = str(tool.run(**args)) or "(no output)"
++                    if name in ("edit_file", "create_file", "delete_file"):
++                        edits += not output.startswith("Error")
+ 
+             except FinishRejected as exc:
+                 output = f"Not finished yet: {exc}"
+@@ -197,10 +250,22 @@ def run_loop(llm, system, user, tools, finish, max_steps, emit, agent):
+                 # A tool error is information for the model, not a crash.
+                 output = f"Error: {exc}"
+ 
+-            messages.append(ToolMessage(
+-                str(output) or "(no output)",
+-                tool_call_id=call["id"],
+-            ))
++            if output.startswith(("Error", "Not finished")):
++                problem(f"{name}: {output}")
++
++            if seen[key] > 1 and name not in ends and name != "run_command":
++                output += (
++                    f"\n[You made this exact call {seen[key]} times. "
++                    "Do something different now.]"
++                )
++
++            if editing and not edits and step >= 3 and name not in ends:
++                output += (
++                    f"\n[{max_steps - step} steps left and nothing is edited "
++                    "yet. If you have seen the code, call edit_file now.]"
++                )
++
++            messages.append(ToolMessage(output, tool_call_id=call["id"]))
+ 
+         if result is not None:
+             return result
+diff --git a/backend/app/agents/nodes.py b/backend/app/agents/nodes.py
+index 3562081..45128bb 100644
+--- a/backend/app/agents/nodes.py
++++ b/backend/app/agents/nodes.py
+@@ -151,12 +151,15 @@ def planner_node(state: AgentState, config: RunnableConfig):
+     emit("step", "Planner is reading the repository.")
+     workspace = Workspace(get_sandbox_manager(), state["sandbox_id"])
+ 
+-    def submit(mode, plan, **_):
+-        if mode not in ("change", "test"):
+-            raise FinishRejected('mode must be "change" or "test".')
++    def submit(mode, plan, files=None, **_):
++        if mode not in ("change", "test", "blocked"):
++            raise FinishRejected('mode must be "change", "test" or "blocked".')
+         if not str(plan).strip():
+             raise FinishRejected("The plan is empty.")
+-        return {"mode": mode, "plan": plan}
++        return {
++            "mode": mode, "plan": plan,
++            "plan_files": [f for f in files or [] if isinstance(f, dict)][:6],
++        }
+ 
+     feedback = state.get("user_feedback")
+     user = f"TASK:\n{short(state['task'], 4000)}\n\n"
+@@ -173,13 +176,25 @@ def planner_node(state: AgentState, config: RunnableConfig):
+         get_llm(), PLANNER_PROMPT, user, workspace.read_tools(),
+         Tool(
+             "submit_plan", "Finish planning.",
+-            {"mode": {**TEXT, "enum": ["change", "test"]}, "plan": TEXT},
++            {
++                "mode": {**TEXT, "enum": ["change", "test", "blocked"]},
++                "plan": TEXT,
++                "files": {"type": "array", "items": {
++                    "type": "object",
++                    "properties": {
++                        "path": TEXT,
++                        "start_line": {"type": ["integer", "null"]},
++                        "end_line": {"type": ["integer", "null"]},
++                    },
++                    "required": ["path"],
++                }},
++            },
+             submit, ("mode", "plan"),
+         ),
+         settings.AGENT_PLANNER_STEPS, emit, "Planner",
+     ) or {"mode": "change", "plan": "Do the task as the user wrote it."}
+ 
+-    if feedback:
++    if feedback and result["mode"] == "test":
+         result["mode"] = "change"
+ 
+     emit("plan", result["plan"], {"mode": result["mode"]})
+@@ -222,16 +237,31 @@ def coder_node(state: AgentState, config: RunnableConfig):
+     current = repo.diff(base)
+     if current.strip():
+         user += f"YOUR CHANGES SO FAR:\n{short(current, 4000)}\n\n"
+-    else:
++
++    # Show the code at once. This saves several searches.
++    code = workspace.excerpts(state.get("plan_files", []))
++    if code:
++        user += f"THE CODE, AS IT IS NOW:\n{code}"
++    elif not current.strip():
+         user += workspace.overview(state["task"] + " " + state["plan"], 2500)
+ 
++    def blocked(reason, **_):
++        if repo.diff(base).strip():
++            raise FinishRejected("you already changed files. Finish the work.")
++        return {"blocked": reason}
++
+     tools = workspace.read_tools() + workspace.edit_tools()
+     finish_tool = Tool(
+         "finish_work", "Finish. Only when the whole task is done.",
+         {"summary": TEXT}, finish, ("summary",),
+     )
+     arguments = (
+-        get_llm(), CODER_PROMPT, user, tools, finish_tool,
++        get_llm(), CODER_PROMPT, user, tools,
++        [finish_tool, Tool(
++            "report_blocked",
++            "Stop, because the code for this task is not in this repository.",
++            {"reason": TEXT}, blocked, ("reason",),
++        )],
+         settings.AGENT_CODER_STEPS, emit,
+     )
+ 
+@@ -240,6 +270,9 @@ def coder_node(state: AgentState, config: RunnableConfig):
+     else:
+         result = run_loop(*arguments, agent="Coder")
+ 
++    if result and result.get("blocked"):
++        return {"has_changes": False, "error": result["blocked"]}
++
+     if result is None:
+         notes.append("The Coder used all its steps before it finished.")
+ 
+@@ -574,6 +607,10 @@ def final_response_node(state: AgentState, config: RunnableConfig):
+         outcome = "failed"
+         message = f"The workspace could not be prepared.\n{state.get('error')}"
+ 
++    elif state["mode"] == "blocked":
++        outcome = "failed"
++        message = f"HandOver could not do this task.\n{state['plan']}"
++
+     elif state["mode"] == "test":
+         outcome = "completed"
+         message = (
+@@ -583,7 +620,12 @@ def final_response_node(state: AgentState, config: RunnableConfig):
+ 
+     elif not state.get("has_changes"):
+         outcome = "failed"
+-        message = "The agent did not make any change."
++        message = (
++            f"HandOver could not do this task.\n{state['error']}"
++            if state.get("error") else
++            "The agent did not make any change. The steps below show the "
++            "problems it had."
++        )
+ 
+     else:
+         repo = GitWorkspace(get_sandbox_manager(), state["sandbox_id"])
+diff --git a/backend/app/agents/prompts.py b/backend/app/agents/prompts.py
+index 423e921..f3a907c 100644
+--- a/backend/app/agents/prompts.py
++++ b/backend/app/agents/prompts.py
+@@ -14,15 +14,21 @@ mode:
+ - "test" when the task asks to run, test, check or analyse, and does not ask
+   for code changes. If the user says not to modify files, mode is "test".
+ 
+-Name real files and functions that you saw. Keep the plan short: what to
++mode is "blocked" when the code the task talks about is not in this repository,
++or the task cannot be understood. Say in the plan what you looked for and what
++you found instead.
++
++In files, list each place to change, with its line numbers. The Coder sees
++exactly that code, so be precise. Name real files and functions that you saw. Keep the plan short: what to
+ change, where, and how to check it. Do not write the code.
+ """
+ 
+ CODER_PROMPT = COMMON + """
+ You are the Coder. Make the change with edit_file and create_file.
+ 
+-- Read the lines you will change before you edit them. old_text must be copied
+-  exactly, without the line number prefix, and must occur once in the file.
++- The code you need is often already shown below. Then edit at once. Otherwise
++  read the lines first. old_text must occur once in the file.
++- If an edit fails, do not repeat it. Read those lines and copy fewer of them.
+ - Make the smallest change that fully does the task. Keep the existing style.
+   Do not touch unrelated code, and do not weaken or delete tests to pass.
+ - Search for callers when you change a function's inputs or result.
+@@ -31,7 +37,8 @@ You are the Coder. Make the change with edit_file and create_file.
+ - Never edit .env files or put secrets in code.
+ - Packages are installed. You can run one test with run_command.
+ 
+-When everything is done, call finish_work with a short summary for the user.
++When everything is done, call finish_work with a short summary for the user. If the code for this task
++does not exist here, call report_blocked and say why. Do not keep searching.
+ """
+ 
+ REVIEWER_PROMPT = COMMON + """
+diff --git a/backend/app/agents/state.py b/backend/app/agents/state.py
+index 09156c0..012576d 100644
+--- a/backend/app/agents/state.py
++++ b/backend/app/agents/state.py
+@@ -18,7 +18,8 @@ class AgentState(TypedDict):
+     notes: NotRequired[list[str]]
+ 
+     # Plan
+-    mode: NotRequired[str]               # "change" or "test"
++    mode: NotRequired[str]               # "change", "test" or "blocked"
++    plan_files: NotRequired[list[dict[str, Any]]]
+     plan: NotRequired[str]
+ 
+     # Change
+diff --git a/backend/app/agents/tools.py b/backend/app/agents/tools.py
+index 036ce0c..4b0cc03 100644
+--- a/backend/app/agents/tools.py
++++ b/backend/app/agents/tools.py
+@@ -88,6 +88,24 @@ class Workspace:
+         )
+         return "\n".join(output) + note
+ 
++    def excerpts(self, places, limit=6000) -> str:
++        """The code that the Planner pointed at, ready for the Coder."""
++        parts, size = [], 0
++        for place in places:
++            try:
++                start = max(1, int(place.get("start_line") or 1) - 15)
++                end = place.get("end_line")
++                text = self.read_file(
++                    place["path"], start, int(end) + 15 if end else start + 80
++                )
++            except Exception:
++                continue  # A wrong path from the Planner is not a problem.
++            if text.startswith("Error") or size + len(text) > limit and parts:
++                continue
++            parts.append(f"{place['path']}\n{text[:limit]}")
++            size += len(text)
++        return "\n\n".join(parts)
++
+     # ---------------- editing ----------------
+ 
+     def _apply(self, change):
+@@ -192,8 +210,9 @@ class Workspace:
+         return [
+             Tool(
+                 "edit_file",
+-                "Replace one exact piece of text. old_text must be copied "
+-                "exactly from the file and must occur once.",
++                "Replace one piece of text. Copy old_text from the file, "
++                "without line numbers. It must occur once. Keep it short: "
++                "only the lines that change.",
+                 {"path": TEXT, "old_text": TEXT, "new_text": TEXT},
+                 self.edit_file, ("path", "old_text", "new_text"),
+             ),
+diff --git a/backend/app/api/routes/reviews.py b/backend/app/api/routes/reviews.py
+index 3009d12..b7cfce6 100644
+--- a/backend/app/api/routes/reviews.py
++++ b/backend/app/api/routes/reviews.py
+@@ -12,7 +12,7 @@ from app.models.agent_run import AgentRun
+ from app.models.task import Task
+ from app.schemas.agent_run import AgentRunResponse
+ from app.services import review_service
+-from app.services.agent_runner import run_agent_task
++from app.services.agent_runner import request_stop, run_agent_task
+ 
+ router = APIRouter(prefix="/agent-runs", tags=["Review"])
+ 
+@@ -51,6 +51,14 @@ def get_task_runs(
+     return [run for run in runs if can_access(run, connection)]
+ 
+ 
++@router.post("/{run_id}/stop", status_code=202)
++def stop(run: AgentRun = Depends(get_run)):
++    if run.status != "running":
++        raise HTTPException(409, f"This task is not running ({run.status}).")
++    request_stop(run.id)
++    return {"message": "Stopping after the current step."}
++
++
+ @router.post("/{run_id}/approve", response_model=AgentRunResponse)
+ def approve(
+     data: Approval,
+diff --git a/backend/app/core/config.py b/backend/app/core/config.py
+index fc577c5..9a1478b 100644
+--- a/backend/app/core/config.py
++++ b/backend/app/core/config.py
+@@ -10,10 +10,11 @@ class Settings(BaseSettings):
+     LLM_MODEL: str
+     LLM_TEMPERATURE: float = 0
+     LLM_MAX_TOKENS: int = 2500
++    LLM_REASONING_EFFORT: str = "low"
+ 
+     # Agent budgets. The defaults suit Groq's small per-minute limits.
+     # Raise them on a paid plan.
+-    AGENT_CONTEXT_CHARS: int = 16000
++    AGENT_CONTEXT_CHARS: int = 12000
+     AGENT_PLANNER_STEPS: int = 6
+     AGENT_CODER_STEPS: int = 16
+     AGENT_REVIEWER_STEPS: int = 4
+diff --git a/backend/app/sandbox/patch_applier.py b/backend/app/sandbox/patch_applier.py
+index 412bec0..d123ada 100644
+--- a/backend/app/sandbox/patch_applier.py
++++ b/backend/app/sandbox/patch_applier.py
+@@ -67,6 +67,69 @@ def build_unified_diff(
+     )
+ 
+ 
++# Characters that models often write instead of the plain ones.
++LOOKALIKES = str.maketrans({
++    "\u00a0": " ", "\u202f": " ", "\u2009": " ", "\u2010": "-",
++    "\u2011": "-", "\u2013": "-", "\u2018": "'", "\u2019": "'",
++    "\u201c": '"', "\u201d": '"',
++})
++
++
++def _plain(line: str) -> str:
++    return " ".join(line.translate(LOOKALIKES).split())
++
++
++def _indent(line: str) -> str:
++    return line[: len(line) - len(line.lstrip())]
++
++
++def replace_similar(text: str, old_text: str, new_text: str) -> str | None:
++    """
++    Replace whole lines that are the same except for spaces or quote style.
++    Only when exactly one place fits. Returns None otherwise.
++    """
++    old = old_text.strip("\n").split("\n")
++    # The "12| " prefix comes from read_file and is not part of the file.
++    if all(re.match(r"\s*\d+\| ?", line) for line in old):
++        old = [re.sub(r"^\s*\d+\| ?", "", line) for line in old]
++        new_text = "\n".join(
++            re.sub(r"^\s*\d+\| ?", "", line) for line in new_text.split("\n")
++        )
++
++    wanted = [_plain(line) for line in old]
++    if not any(wanted):
++        return None
++
++    lines = text.split("\n")
++    plain = [_plain(line) for line in lines]
++    places = [
++        i for i in range(len(lines) - len(wanted) + 1)
++        if plain[i:i + len(wanted)] == wanted
++    ]
++    if len(places) != 1:
++        return None
++
++    start = places[0]
++    found = lines[start:start + len(old)]
++    unchanged = {}
++    indents = {}
++    for written, real in zip(old, found):
++        unchanged.setdefault(_plain(written), real)
++        if written.strip():
++            indents.setdefault(_indent(written), _indent(real))
++
++    result = []
++    for line in new_text.strip("\n").split("\n") if new_text.strip() else []:
++        if _plain(line) in unchanged and line.strip():
++            result.append(unchanged[_plain(line)])
++        elif _indent(line) in indents:
++            result.append(indents[_indent(line)] + line.lstrip())
++        else:
++            result.append(line)
++
++    return "\n".join(lines[:start] + result + lines[start + len(old):])
++
++
+ def apply_file_change(
+     change: dict[str, Any],
+     original: str | None,
+@@ -140,6 +203,12 @@ def apply_file_change(
+ 
+             occurrences = updated.count(old_text)
+ 
++            if occurrences == 0:
++                similar = replace_similar(updated, old_text, new_text)
++                if similar is not None:
++                    updated = similar
++                    continue
++
+             if occurrences != 1:
+                 raise ValueError(
+                     f"Patch {index} for {path} is ambiguous or stale: "
+diff --git a/backend/app/services/agent_runner.py b/backend/app/services/agent_runner.py
+index edc8bd9..653d72d 100644
+--- a/backend/app/services/agent_runner.py
++++ b/backend/app/services/agent_runner.py
+@@ -110,8 +110,24 @@ def mark_workflow_started(task_id, run_id):
+ # PROGRESS EVENTS
+ # --------------------------------------------------
+ 
++class TaskStopped(Exception):
++    """The user pressed Stop."""
++
++
++_stop_requests: set[int] = set()
++
++
++def request_stop(run_id: int):
++    """Works because the tasks run inside this backend process."""
++    _stop_requests.add(run_id)
++
++
+ def event_writer(run_id):
+ 
++    def check():
++        if run_id in _stop_requests:
++            raise TaskStopped()
++
+     def emit(event_type, description, event_data=None):
+         try:
+             with SessionLocal() as db:
+@@ -124,7 +140,9 @@ def event_writer(run_id):
+         except Exception as exc:
+             # Progress is nice to have. It must not stop the task.
+             print(f"Could not save an event: {exc}")
++        check()
+ 
++    emit.check = check
+     return emit
+ 
+ 
+@@ -194,6 +212,13 @@ def run_agent_task(task_id: int, run_id: int):
+         finish_run(task_id, run_id, result["outcome"], result)
+         emit(f"workflow_{result['outcome']}", result["final_response"])
+ 
++    except TaskStopped:
++        _stop_requests.discard(run_id)
++        finish_run(task_id, run_id, "stopped", {
++            "final_response": "You stopped this task. Nothing was published.",
++        })
++        emit("workflow_stopped", "Stopped.")
++
+     except Exception as exc:
+         print(f"Workflow error for task {task_id}: {exc}")
+         message = str(exc)[:2000]
+@@ -209,6 +234,7 @@ def run_agent_task(task_id: int, run_id: int):
+         emit("workflow_failed", message)
+ 
+     finally:
++        _stop_requests.discard(run_id)
+         if sandbox_id:
+             try:
+                 get_sandbox_manager().terminate_sandbox(sandbox_id)
+diff --git a/backend/tests/test_agents.py b/backend/tests/test_agents.py
+index 2e823d8..006c174 100644
+--- a/backend/tests/test_agents.py
++++ b/backend/tests/test_agents.py
+@@ -112,7 +112,9 @@ def test_finish_can_be_refused():
+ 
+ 
+ def test_loop_stops_at_its_step_limit():
+-    assert run(FakeModel(*[AIMessage("hm")] * 3), steps=3) is None
++    assert run(FakeModel(*[says("look")] * 3), steps=3) is None
++    # Answers without a tool call have their own limit.
++    assert run(FakeModel(*[AIMessage("hm")] * 8), steps=3) is None
+ 
+ 
+ def test_compact_fits_and_keeps_tool_pairs():
+@@ -145,3 +147,45 @@ def test_publisher_explains_missing_permissions():
+     with pytest.raises(GitHubAPIError, match="Contents: Read and write"):
+         GitHubPublisher("t", "o", "r", transport).publish(
+             "b", "main", "handover/x", [], "t", "")
++
++
++# ---------------- fixes from the first real Groq run ----------------
++
++def edit(text, old, new):
++    return apply_file_change({
++        "path": "a.jsx", "operation": "patch",
++        "patches": [{"old_text": old, "new_text": new}],
++    }, text)["content"]
++
++
++def test_edit_accepts_different_spaces_and_keeps_the_files_own():
++    text = "<div>\r\n      <h2>\r\n        Sign In\r\n      </h2>\r\n</div>\r\n"
++    assert edit(text, "<h2>\n  Sign In\n</h2>", "<h2>\n  Welcome\n</h2>") == (
++        text.replace("Sign In", "Welcome"))
++
++
++def test_edit_accepts_line_numbers_and_typographic_characters():
++    assert edit("  a('x-y');\n", "7|   a(\u2018x\u2011y\u2019);", "7|   b();") == "  b();\n"
++
++
++def test_similar_text_in_two_places_is_still_refused():
++    with pytest.raises(ValueError, match="matched 0 times"):
++        edit("  go( 1);\n    go( 1);\n", "go(  1);", "stop();")
++
++
++def test_mixed_line_endings():
++    assert edit("a\r\nb\nc\r\n", "b", "x") == "a\r\nx\nc\r\n"
++
++
++def test_optional_arguments_may_be_null():
++    tool = Tool("t", "", {"a": {"type": "string"}, "b": {"type": "integer"}},
++                print, ("a",))
++    properties = tool.schema()["function"]["parameters"]["properties"]
++    assert properties["a"]["type"] == "string"
++    assert properties["b"]["type"] == ["integer", "null"]
++
++
++def test_refused_calls_do_not_use_up_steps():
++    model = FakeModel(*[AIMessage("thinking...")] * 4, says("look"),
++                      says("finish", ok=1))
++    assert run(model, steps=3) == {"ok": 1}
+diff --git a/frontend/src/components/status.js b/frontend/src/components/status.js
+index 7d83531..ba26627 100644
+--- a/frontend/src/components/status.js
++++ b/frontend/src/components/status.js
+@@ -17,6 +17,7 @@ export const TASK_STATUS = {
+     completed: ["Testing finished", GREEN],
+     changes_requested: ["Changes requested", MUTED],
+     rejected: ["Rejected", MUTED],
++    stopped: ["Stopped", MUTED],
+     failed: ["Failed", RED],
+ };
+ 
+diff --git a/frontend/src/pages/TaskDetail.jsx b/frontend/src/pages/TaskDetail.jsx
+index d51d716..4001ecd 100644
+--- a/frontend/src/pages/TaskDetail.jsx
++++ b/frontend/src/pages/TaskDetail.jsx
+@@ -7,6 +7,7 @@ import {
+     getTaskRuns,
+     rejectRun,
+     requestChanges,
++    stopRun,
+ } from "../services/api";
+ import DiffView from "../components/DiffView";
+ import StatusText from "../components/StatusText";
+@@ -36,14 +37,17 @@ function Progress({ events, active }) {
+     return (
+         <ol className="space-y-1.5 text-sm" aria-live="polite">
+             {shown.map((event, index) => {
+-                const main = event.event_type !== "agent_step";
++                const problem = event.event_type === "agent_problem";
++                const main = event.event_type !== "agent_step" && !problem;
+                 const current = active && index === shown.length - 1;
+ 
+                 return (
+                     <li
+                         key={event.id}
+                         className={`flex gap-2 break-words ${main ? "" : "pl-5 font-mono text-xs"}`}
+-                        style={{ color: main ? "#fff" : MUTED }}
++                        style={{
++                            color: problem ? "#FBBF24" : main ? "#fff" : MUTED,
++                        }}
+                     >
+                         <span className="min-w-0">{event.description}</span>
+                         {current && (
+@@ -60,6 +64,42 @@ function Progress({ events, active }) {
+     );
+ }
+ 
++function StopButton({ runId }) {
++    const [state, setState] = useState("idle");
++    const [error, setError] = useState("");
++
++    async function stop() {
++        setState("stopping");
++        setError("");
++        try {
++            await stopRun(runId);
++        } catch (err) {
++            setState("idle");
++            setError(err.message);
++        }
++    }
++
++    return (
++        <div className="mt-5">
++            <button
++                onClick={stop}
++                disabled={state === "stopping"}
++                className="border rounded-md px-4 py-2 text-sm disabled:opacity-40"
++                style={{ borderColor: LINE }}
++            >
++                {state === "stopping"
++                    ? "Stopping after this step..."
++                    : "Stop task"}
++            </button>
++            {error && (
++                <p role="alert" className="text-sm text-red-400 mt-2">
++                    {error}
++                </p>
++            )}
++        </div>
++    );
++}
++
+ function Checks({ checks }) {
+     return (
+         <ul
+@@ -337,6 +377,9 @@ export default function TaskDetail({ taskId, connected, onBack }) {
+                     {active ? (
+                         <Section title="Progress">
+                             <Progress events={events} active />
++                            {run?.status === "running" && (
++                                <StopButton key={run.id} runId={run.id} />
++                            )}
+                         </Section>
+                     ) : (
+                         <>
+diff --git a/frontend/src/services/api.js b/frontend/src/services/api.js
+index 4927e9c..1e40ace 100644
+--- a/frontend/src/services/api.js
++++ b/frontend/src/services/api.js
+@@ -87,3 +87,7 @@ export function requestChanges(runId, feedback) {
+         body: JSON.stringify({ feedback }),
+     });
+ }
++
++export function stopRun(runId) {
++    return apiRequest(`/api/agent-runs/${runId}/stop`, { method: "POST" });
++}

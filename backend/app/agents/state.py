@@ -3,61 +3,45 @@ from typing import Any, NotRequired, TypedDict
 
 class AgentState(TypedDict):
 
-    # User request
+    # Request
     task: str
+    sandbox_id: str
+    repository_url: NotRequired[str | None]
+    repository_branch: NotRequired[str | None]
+    user_feedback: NotRequired[str]      # from "Request changes"
+    previous_patch: NotRequired[str]
 
-    # Repository
-    repository_url: NotRequired[str]
-    repository_branch: NotRequired[str]
-    repository_status: NotRequired[str]
-    repository_context: NotRequired[str]
+    # Workspace
     workspace_status: NotRequired[str]
+    error: NotRequired[str]
+    base_commit: NotRequired[str]
+    notes: NotRequired[list[str]]
 
-    # Planning and coding
+    # Plan
+    mode: NotRequired[str]               # "change", "test" or "blocked"
+    plan_files: NotRequired[list[Any]]
     plan: NotRequired[str]
-    code_changes: NotRequired[str]
-    changed_files: NotRequired[list[str]]
-    dependency_installation_results: NotRequired[list[dict[str, Any]]]
 
-    # Code review
-    review_feedback: NotRequired[str]
-    is_approved: NotRequired[bool]
+    # Change
+    summary: NotRequired[str]
+    has_changes: NotRequired[bool]
+    feedback: NotRequired[str]
+    review: NotRequired[dict[str, Any]]
+    review_round: NotRequired[int]
 
-    # Docker sandbox
-    sandbox_id: NotRequired[str]
-    execution_output: NotRequired[str]
-    execution_exit_code: NotRequired[int]
-    execution_status: NotRequired[str]
-
-    # Project analysis
-    project_info: NotRequired[dict[str, Any]]
-    dependency_status: NotRequired[str]
-
-    # Application
-    application_status: NotRequired[str]
-    application_url: NotRequired[str]
-    application_results: NotRequired[list[dict[str, Any]]]
-
-    # Browser
-    browser_status: NotRequired[str]
-    browser_url: NotRequired[str]
-    browser_title: NotRequired[str]
-    browser_content: NotRequired[str]
-    browser_screenshot: NotRequired[str]
-    browser_console_errors: NotRequired[list[str]]
-    browser_page_errors: NotRequired[list[str]]
-
-    # Testing
-    test_results: NotRequired[str]
-    tests_passed: NotRequired[bool | None]
+    # Verification
+    project: NotRequired[dict[str, Any]]
+    install_checks: NotRequired[list[dict[str, Any]]]
     baseline_tests: NotRequired[dict[str, Any]]
-    repository_tests: NotRequired[dict[str, Any]]
-    verification_status: NotRequired[str]
-
-    # Debugging
+    baseline_apps: NotRequired[list[dict[str, Any]]]
+    agent_checks: NotRequired[list[dict[str, Any]]]
+    not_tested: NotRequired[list[str]]
+    checks: NotRequired[list[dict[str, Any]]]
+    screenshot: NotRequired[str | None]
+    verification_status: NotRequired[str]  # verified, failed, incomplete
+    verification_reason: NotRequired[str]
     retry_count: NotRequired[int]
-    max_retries: NotRequired[int]
-    errors: NotRequired[list[str]]
 
-    # Final result
+    # Result
     final_response: NotRequired[str]
+    result: NotRequired[dict[str, Any]]

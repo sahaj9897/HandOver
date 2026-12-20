@@ -1,4 +1,5 @@
 
+import base64
 import re
 import shlex
 from urllib.parse import urlparse
@@ -75,7 +76,8 @@ class RepositoryCloner:
             for part in command_parts
         )
 
-        askpass_path = ".handover-git-askpass.sh"
+        # Outside /workspace: git clone needs an empty folder.
+        askpass_path = "/tmp/handover-git-askpass.sh"
 
         if access_token:
             # Keep the token out of the Git command and repository URL.
@@ -90,19 +92,16 @@ class RepositoryCloner:
                 "esac\n"
             )
 
-            manager.write_file(
-                sandbox_id,
-                askpass_path,
-                askpass_script,
-            )
+            encoded = base64.b64encode(askpass_script.encode()).decode()
 
             manager.execute_command(
                 sandbox_id,
-                f"chmod 700 {shlex.quote(askpass_path)}",
+                f"umask 077; echo {encoded} | base64 -d > {askpass_path}; "
+                f"chmod 700 {askpass_path}",
             )
 
             command = (
-                f"GIT_ASKPASS={shlex.quote('./' + askpass_path)} "
+                f"GIT_ASKPASS={askpass_path} "
                 "GIT_TERMINAL_PROMPT=0 "
                 + command
             )

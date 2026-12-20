@@ -1,1493 +1,654 @@
+"""The steps of a HandOver task. See graph.py for their order."""
 
-import os
-import json
-import uuid
-import random
-import time
+from langchain_core.runnables import RunnableConfig
 
-from pathlib import PurePosixPath
-from app.sandbox.patch_executor import apply_changes_to_workspace
-from langchain.chat_models import init_chat_model
-from app.sandbox.verifier import check_syntax, run_tests
-
-from app.core.config import settings
-from app.agents.state import AgentState
-
+from app.agents.llm import LLMQuotaError, RequestTooLarge, get_llm
+from app.agents.loop import FinishRejected, Tool, run_loop
 from app.agents.prompts import (
-    PLANNER_PROMPT,
     CODER_PROMPT,
+    DEBUGGER_PROMPT,
+    PLANNER_PROMPT,
     REVIEWER_PROMPT,
     TESTER_PROMPT,
-    DEBUGGER_PROMPT,
 )
-
+from app.agents.state import AgentState
+from app.agents.tester import CheckRunner
+from app.agents.tools import Workspace
+from app.agents.verification import (
+    MANIFESTS,
+    app_checks,
+    clean,
+    compare_with_baseline,
+    install,
+    judge,
+    list_repo_files,
+    make_check,
+    start_apps,
+    task_is_proven,
+    test_checks,
+)
+from app.core.config import settings
+from app.sandbox.application_runner import ApplicationRunner
+from app.sandbox.git_workspace import GitWorkspace
 from app.sandbox.manager import SandboxManager
 from app.sandbox.repository_cloner import RepositoryCloner
-from app.sandbox.project_detector import detect_project
-from app.sandbox.project_setup import install_dependencies
-from app.sandbox.application_runner import ApplicationRunner
+from app.sandbox.verifier import check_syntax, run_tests
 
-
-# --------------------------------------------------
-# SHARED SANDBOX MANAGER
-# --------------------------------------------------
+TEXT = {"type": "string"}
+TEXT_LIST = {"type": "array", "items": TEXT}
 
 _sandbox_manager = None
 
 
 def get_sandbox_manager():
-
     global _sandbox_manager
-
     if _sandbox_manager is None:
         _sandbox_manager = SandboxManager()
-
     return _sandbox_manager
 
 
-# --------------------------------------------------
-# LLM FACTORY
-# --------------------------------------------------
-
-def get_llm():
-
-    provider = settings.LLM_PROVIDER.lower()
-
-    api_keys = {
-        "groq": settings.GROQ_API_KEY,
-        "openai": settings.OPENAI_API_KEY,
-        "google_genai": settings.GOOGLE_API_KEY,
-        "anthropic": settings.ANTHROPIC_API_KEY,
-    }
-
-    env_names = {
-        "groq": "GROQ_API_KEY",
-        "openai": "OPENAI_API_KEY",
-        "google_genai": "GOOGLE_API_KEY",
-        "anthropic": "ANTHROPIC_API_KEY",
-    }
-
-    api_key = api_keys.get(provider)
-    env_name = env_names.get(provider)
-
-    if not api_key or not env_name:
-        raise ValueError(
-            f"API key for provider '{provider}' is missing "
-            "or the provider is unsupported."
-        )
-
-    os.environ[env_name] = api_key
-
-    return init_chat_model(
-        model=settings.LLM_MODEL,
-        model_provider=provider,
-        temperature=settings.LLM_TEMPERATURE,
-    )
+def emitter(config):
+    """Progress reporting. The runner stores these events for the UI."""
+    emit = (config or {}).get("configurable", {}).get("emit")
+    return emit or (lambda kind, text, data=None: None)
 
 
-def invoke_llm_with_retry(llm, messages, max_retries=3):
-    """Invoke the model with bounded retries for temporary rate limits.
-
-    Non-rate-limit errors are raised immediately. A short exponential backoff
-    helps with transient 429 responses without hiding persistent quota issues.
+def optional_loop(notes, agent, *args, **kwargs):
     """
-    for attempt in range(max_retries + 1):
-        try:
-            return llm.invoke(messages)
-        except Exception as exc:
-            status_code = getattr(exc, "status_code", None)
-            response = getattr(exc, "response", None)
-            if status_code is None and response is not None:
-                status_code = getattr(response, "status_code", None)
-
-            message = str(exc).lower()
-            is_rate_limit = (
-                status_code == 429
-                or "rate limit" in message
-                or "rate_limit_exceeded" in message
-            )
-
-            if not is_rate_limit or attempt >= max_retries:
-                raise
-
-            # Respect Retry-After when the provider supplies it.
-            retry_after = None
-            headers = getattr(response, "headers", None)
-            if headers:
-                retry_after = headers.get("retry-after")
-
-            try:
-                delay = float(retry_after) if retry_after else min(2 ** attempt, 8)
-            except (TypeError, ValueError):
-                delay = min(2 ** attempt, 8)
-
-            delay = max(1.0, min(delay, 30.0)) + random.uniform(0, 0.25)
-            print(
-                f"LLM rate limit reached. Retrying in {delay:.1f}s "
-                f"(attempt {attempt + 1}/{max_retries})."
-            )
-            time.sleep(delay)
-
-
-def response_text(response):
-
-    content = response.content
-
-    if isinstance(content, str):
-        return content
-
-    return str(content)
-
-
-# --------------------------------------------------
-# REPOSITORY FILE SCANNER
-# --------------------------------------------------
-
-def scan_repository(manager, sandbox_id: str):
+    Run an agent that the task can live without. If the LLM quota ends here,
+    the finished work is kept and the user is told.
     """
-    Scan the complete repository while excluding generated,
-    dependency, and version-control directories.
-    """
-
-    command = (
-        "find . "
-        "\\( "
-        "-type d "
-        "\\( "
-        "-name .git "
-        "-o -name node_modules "
-        "-o -name .venv "
-        "-o -name venv "
-        "-o -name __pycache__ "
-        "-o -name dist "
-        "-o -name build "
-        "-o -name .next "
-        "-o -name coverage "
-        "-o -name .pytest_cache "
-        "-o -name target "
-        "-o -name vendor "
-        "\\) "
-        "-prune "
-        "\\) "
-        "-o -type f -print "
-        "| sort"
-    )
-
-    result = manager.execute_command(
-        sandbox_id,
-        command,
-    )
-
-    if result.get("exit_code") != 0:
-        raise RuntimeError(
-            "Repository scanning failed:\n"
-            + result.get("output", "")
-        )
-
-    files = [
-        path.strip().removeprefix("./")
-        for path in result.get("output", "").splitlines()
-        if path.strip()
-    ]
-
-    return files
+    try:
+        return run_loop(*args, agent=agent, **kwargs)
+    except (LLMQuotaError, RequestTooLarge) as exc:
+        notes.append(f"{agent} could not run: {clean(exc, 300)}")
+        return None
 
 
-# --------------------------------------------------
-# REPOSITORY CONTEXT BUILDER
-# --------------------------------------------------
-
-def build_repository_context(manager, sandbox_id):
-
-    files = scan_repository(manager, sandbox_id)
-
-    important_names = {
-        "package.json",
-        "pyproject.toml",
-        "requirements.txt",
-        "Pipfile",
-        "pom.xml",
-        "build.gradle",
-        "build.gradle.kts",
-        "go.mod",
-        "Cargo.toml",
-        "composer.json",
-        "Gemfile",
-        "Dockerfile",
-        "docker-compose.yml",
-        "docker-compose.yaml",
-        "README",
-        "README.md",
-        "README.txt",
-        "README.rst",
-        "AGENTS.md",
-        "vite.config.js",
-        "vite.config.ts",
-        "next.config.js",
-        "next.config.ts",
-        "tsconfig.json",
-        "manage.py",
-    }
-
-    source_extensions = {
-        ".py",
-        ".js",
-        ".jsx",
-        ".ts",
-        ".tsx",
-        ".java",
-        ".go",
-        ".rs",
-        ".cpp",
-        ".c",
-        ".h",
-        ".hpp",
-        ".cs",
-        ".php",
-        ".rb",
-        ".swift",
-        ".kt",
-        ".sql",
-    }
-
-    # Never include secret files or dependency lockfiles
-    # in the LLM context.
-    excluded_names = {
-        ".env",
-        ".env.local",
-        ".env.production",
-        ".env.development",
-        "package-lock.json",
-        "yarn.lock",
-        "pnpm-lock.yaml",
-        "poetry.lock",
-        "Pipfile.lock",
-        "Cargo.lock",
-        "composer.lock",
-        "Gemfile.lock",
-        "id_rsa",
-        "id_ed25519",
-    }
-
-    def safe_to_read(path):
-        name = PurePosixPath(path).name.lower()
-
-        if name in excluded_names:
-            return False
-
-        if name.startswith(".env."):
-            return False
-
-        if name.endswith((".pem", ".key", ".p12", ".pfx")):
-            return False
-
-        return True
-
-    selected_files = []
-    selected_set = set()
-
-    def add_file(path):
-        if path in selected_set:
-            return
-
-        if not safe_to_read(path):
-            return
-
-        selected_files.append(path)
-        selected_set.add(path)
-
-    # 1. Include important manifests and configuration files.
-    for path in files:
-        if PurePosixPath(path).name in important_names:
-            add_file(path)
-
-    # 2. Include likely application entry points.
-    entry_names = {
-        "index.js",
-        "index.jsx",
-        "index.ts",
-        "index.tsx",
-        "server.js",
-        "server.ts",
-        "main.py",
-        "app.py",
-        "main.go",
-        "main.rs",
-        "Program.cs",
-        "App.js",
-        "App.jsx",
-        "App.tsx",
-    }
-
-    for path in files:
-        if PurePosixPath(path).name in entry_names:
-            add_file(path)
-
-    # 3. Include representative source files from each
-    # top-level application directory.
-    source_groups = {}
-
-    for path in files:
-        parsed = PurePosixPath(path)
-
-        if parsed.suffix.lower() not in source_extensions:
-            continue
-
-        if path in selected_set or not safe_to_read(path):
-            continue
-
-        group = (
-            parsed.parts[0]
-            if len(parsed.parts) > 1
-            else "."
-        )
-
-        source_groups.setdefault(group, []).append(path)
-
-    # Select files round-robin so one large folder
-    # cannot consume the entire source-file allowance.
-    group_lists = list(source_groups.values())
-
-    source_limit = 24
-    source_count = 0
-    index = 0
-
-    while source_count < source_limit:
-
-        added_in_round = False
-
-        for group in group_lists:
-            if index < len(group):
-                add_file(group[index])
-                source_count += 1
-                added_in_round = True
-
-                if source_count >= source_limit:
-                    break
-
-        if not added_in_round:
-            break
-
-        index += 1
-
-    # 4. Build a useful repository tree.
-    tree_limit = 500
-
-    tree = files[:tree_limit]
-
-    tree_text = "\n".join(tree)
-
-    if len(files) > tree_limit:
-        tree_text += (
-            f"\n... {len(files) - tree_limit} "
-            "additional files omitted from display."
-        )
-
-    context_parts = [
-        "REPOSITORY FILE TREE:",
-        tree_text,
-        "\nREPOSITORY FILE COUNT:",
-        str(len(files)),
-        "\nSELECTED FILE CONTENTS:",
-    ]
-
-    total_chars = 0
-    max_total_chars = 24000
-    max_file_chars = 3500
-
-    # 5. Read selected files using a larger context budget.
-    for path in selected_files:
-
-        if total_chars >= max_total_chars:
-            break
-
-        try:
-            content = manager.read_file(
-                sandbox_id,
-                path,
-            )
-
-            if not isinstance(content, str):
-                content = str(content)
-
-            remaining = max_total_chars - total_chars
-
-            content = content[:min(
-                max_file_chars,
-                remaining,
-            )]
-
-            section = (
-                f"\n--- FILE: {path} ---\n"
-                f"{content}\n"
-            )
-
-            context_parts.append(section)
-            total_chars += len(section)
-
-        except Exception as exc:
-            context_parts.append(
-                f"\n--- FILE: {path} ---\n"
-                f"Could not read file: {exc}\n"
-            )
-
-    return "\n".join(context_parts)
+def short(text, limit):
+    text = str(text or "")
+    return text if len(text) <= limit else text[:limit] + "\n[...cut...]"
 
 
-# --------------------------------------------------
-# PREPARE WORKSPACE
-# --------------------------------------------------
+# ------------------------------------------------------------------
+# Workspace
+# ------------------------------------------------------------------
 
-def prepare_workspace_node(state: AgentState):
-
+def prepare_workspace_node(state: AgentState, config: RunnableConfig):
+    emit = emitter(config)
     manager = get_sandbox_manager()
-
-    sandbox_id = (
-        state.get("sandbox_id")
-        or f"run-{uuid.uuid4().hex[:16]}"
-    )
+    sandbox_id = state["sandbox_id"]
+    emit("step", "Creating the sandbox and cloning the repository.")
 
     try:
+        manager.create_sandbox(sandbox_id)
 
-        # Create Docker sandbox.
-        if not state.get("sandbox_id"):
-
-            manager.create_sandbox(sandbox_id)
-
-        repository_url = state.get("repository_url")
-
-        if repository_url:
-
-            cloner = RepositoryCloner()
-
-            clone_result = cloner.clone(
+        if state.get("repository_url"):
+            RepositoryCloner().clone(
                 manager=manager,
                 sandbox_id=sandbox_id,
-                repository_url=repository_url,
+                repository_url=state["repository_url"],
                 branch=state.get("repository_branch"),
+                # Passed through config, so it is never saved with the state.
+                access_token=config["configurable"].get("access_token"),
             )
 
-            repository_status = clone_result["status"]
+        repo = GitWorkspace(manager, sandbox_id)
+        base = repo.start()
+        notes = []
 
-        else:
-
-            repository_status = "not_provided"
+        if state.get("previous_patch"):
+            if repo.apply_patch(state["previous_patch"]):
+                notes.append("Continued from the previous change.")
+            else:
+                notes.append(
+                    "The branch has moved on, so the previous change was "
+                    "made again from the start."
+                )
 
         return {
-            "sandbox_id": sandbox_id,
-            "repository_status": repository_status,
-            "workspace_status": "ready",
-            "retry_count": state.get("retry_count", 0),
-            "max_retries": state.get("max_retries", 2),
+            "workspace_status": "ready", "base_commit": base, "notes": notes,
         }
 
     except Exception as exc:
+        return {"workspace_status": "failed", "error": clean(exc, 1500)}
 
+
+def setup_project_node(state: AgentState, config: RunnableConfig):
+    """Install packages and run the repository's tests before any change."""
+    emit = emitter(config)
+    manager, sandbox_id = get_sandbox_manager(), state["sandbox_id"]
+    repo = GitWorkspace(manager, sandbox_id)
+
+    emit("step", "Installing packages.")
+    project, checks = install(manager, sandbox_id)
+    baseline = {}
+
+    if state["mode"] == "change":
+        emit("step", "Running the existing tests before the change.")
+        # A continued task already has edits. Test the original code.
+        repo.snapshot(state["base_commit"])
+        repo.visit(state["base_commit"])
+        baseline = run_tests(
+            manager, sandbox_id, project["applications"],
+            list_repo_files(manager, sandbox_id),
+        )
+        # This also removes files that installs and tests wrote.
+        repo.visit("handover-work")
+
+    return {
+        "project": project, "install_checks": checks,
+        "baseline_tests": baseline,
+    }
+
+
+# ------------------------------------------------------------------
+# Planner
+# ------------------------------------------------------------------
+
+def planner_node(state: AgentState, config: RunnableConfig):
+    emit = emitter(config)
+    emit("step", "Planner is reading the repository.")
+    workspace = Workspace(get_sandbox_manager(), state["sandbox_id"])
+
+    def submit(mode, plan, files=None, **_):
+        if mode not in ("change", "test", "blocked"):
+            raise FinishRejected('mode must be "change", "test" or "blocked".')
+        if not str(plan).strip():
+            raise FinishRejected("The plan is empty.")
         return {
-            "sandbox_id": sandbox_id,
-            "workspace_status": "failed",
-            "repository_status": "failed",
-            "execution_status": "failed",
-            "execution_exit_code": 1,
-            "execution_output": str(exc),
-            "errors": [str(exc)],
+            "mode": mode, "plan": plan,
+            "plan_files": list(files or [])[:6],
         }
 
+    feedback = state.get("user_feedback")
+    user = f"TASK:\n{short(state['task'], 4000)}\n\n"
 
-# --------------------------------------------------
-# PLANNER AGENT
-# --------------------------------------------------
-
-def planner_node(state: AgentState):
-
-    manager = get_sandbox_manager()
-
-    sandbox_id = state.get("sandbox_id")
-
-    if not sandbox_id:
-        raise RuntimeError(
-            "Planner cannot run without a prepared workspace."
+    if feedback:
+        user += (
+            "The user reviewed an earlier version of this change and asks:\n"
+            f"{short(feedback, 2000)}\nPlan only what is still needed.\n\n"
         )
 
-    repository_context = build_repository_context(
-        manager,
-        sandbox_id,
+    workspace.focus_on(state["task"], feedback)
+    code = workspace.excerpts()
+    if code:
+        user += f"CODE THAT THE TASK MENTIONS:\n{code}\n\n"
+    user += workspace.overview(
+        f"{state['task']} {feedback or ''}", 2000 if code else 5000
     )
 
-    llm = get_llm()
-
-    response = invoke_llm_with_retry(llm, [
-        ("system", PLANNER_PROMPT),
-        (
-            "human",
-            f"""
-USER TASK:
-{state["task"][:1000]}
-
-ACTUAL REPOSITORY CONTEXT:
-{repository_context[:3500]}
-
-Analyze the repository and create a concise implementation plan.
-Do not generate code.
-"""
+    result = run_loop(
+        get_llm(), PLANNER_PROMPT, user, workspace.read_tools(),
+        Tool(
+            "submit_plan", "Finish planning.",
+            {
+                "mode": {**TEXT, "enum": ["change", "test", "blocked"]},
+                "plan": TEXT,
+                # Plain text is what models write most reliably.
+                "files": {
+                    "type": "array", "items": TEXT,
+                    "description": 'Places to change: "src/a.js:10-20"',
+                },
+            },
+            submit, ("mode", "plan"),
         ),
-    ])
+        settings.AGENT_PLANNER_STEPS, emit, "Planner",
+    ) or {"mode": "change", "plan": "Do the task as the user wrote it."}
+
+    if feedback and result["mode"] == "test":
+        result["mode"] = "change"
+
+    emit("plan", result["plan"], {"mode": result["mode"]})
+    return result
+
+
+# ------------------------------------------------------------------
+# Coder
+# ------------------------------------------------------------------
+
+def coder_node(state: AgentState, config: RunnableConfig):
+    emit = emitter(config)
+    manager, sandbox_id = get_sandbox_manager(), state["sandbox_id"]
+    workspace = Workspace(manager, sandbox_id)
+    repo, base = workspace.repo, state["base_commit"]
+    notes = list(state.get("notes", []))
+    retry = bool(state.get("feedback"))
+
+    emit("step", "Coder is fixing the problems." if retry
+         else "Coder is making the change.")
+
+    def finish(summary, **_):
+        paths = repo.changed_paths(base)
+        errors = check_syntax(manager, sandbox_id, paths)
+        if errors:
+            raise FinishRejected(f"fix this first:\n{errors[-1000:]}")
+        if not repo.diff(base).strip():
+            raise FinishRejected("you have not changed any file.")
+        return {"summary": summary}
+
+    user = (
+        f"TASK:\n{short(state['task'], 4000)}\n\n"
+        f"PLAN:\n{short(state['plan'], 2500)}\n\n"
+    )
+    if state.get("user_feedback"):
+        user += f"THE USER ASKS FOR:\n{short(state['user_feedback'], 2000)}\n\n"
+    if state.get("feedback"):
+        user += f"FIX THESE PROBLEMS:\n{short(state['feedback'], 3000)}\n\n"
+
+    current = repo.diff(base)
+    if current.strip():
+        user += f"YOUR CHANGES SO FAR:\n{short(current, 4000)}\n\n"
+
+    # Show the code at once. This saves several searches.
+    workspace.focus_on(
+        state["task"], state["plan"], state.get("user_feedback"),
+        state.get("feedback"), places=state.get("plan_files") or [],
+    )
+    code = workspace.excerpts()
+    if code:
+        user += f"THE CODE, AS IT IS NOW:\n{code}"
+    elif not current.strip():
+        user += workspace.overview(state["task"] + " " + state["plan"], 2500)
+
+    def blocked(reason, **_):
+        if repo.diff(base).strip():
+            raise FinishRejected("you already changed files. Finish the work.")
+        return {"blocked": reason}
+
+    tools = workspace.read_tools() + workspace.edit_tools()
+    finish_tool = Tool(
+        "finish_work", "Finish. Only when the whole task is done.",
+        {"summary": TEXT}, finish, ("summary",),
+    )
+    arguments = (
+        get_llm(), CODER_PROMPT, user, tools,
+        [finish_tool, Tool(
+            "report_blocked",
+            "Stop, because the code for this task is not in this repository.",
+            {"reason": TEXT}, blocked, ("reason",),
+        )],
+        settings.AGENT_CODER_STEPS, emit,
+    )
+
+    if current.strip():
+        result = optional_loop(notes, "Coder", *arguments)
+    else:
+        result = run_loop(*arguments, agent="Coder")
+
+    if result and result.get("blocked"):
+        return {"has_changes": False, "error": result["blocked"]}
+
+    if result is None:
+        notes.append("The Coder used all its steps before it finished.")
+
+    for note in repo.snapshot(base):
+        if note not in notes:
+            notes.append(note)
 
     return {
-        "repository_context": repository_context,
-        "plan": response_text(response),
+        "summary": (result or {}).get("summary") or state.get("summary", ""),
+        "has_changes": bool(
+            repo.git(f"diff --name-only {base} HEAD").strip()
+        ),
+        "feedback": "",
+        "notes": notes,
     }
 
 
-# --------------------------------------------------
-# CODER AGENT
-# --------------------------------------------------
+# ------------------------------------------------------------------
+# Reviewer
+# ------------------------------------------------------------------
 
-# --------------------------------------------------
-# CODER AGENT
-# --------------------------------------------------
+def reviewer_node(state: AgentState, config: RunnableConfig):
+    emit = emitter(config)
+    emit("step", "Reviewer is reading the diff.")
+    workspace = Workspace(get_sandbox_manager(), state["sandbox_id"])
+    base = state["base_commit"]
+    notes = list(state.get("notes", []))
 
-def coder_node(state: AgentState):
+    def submit(status, reason="", issues=None, **_):
+        issues = [
+            i if isinstance(i, dict) else {"file": "", "problem": str(i)}
+            for i in issues or []
+        ]
+        if status == "rejected" and not issues:
+            raise FinishRejected("name the file and the problem in issues.")
+        return {
+            "status": "approved" if status == "approved" else "rejected",
+            "reason": reason, "issues": issues,
+        }
 
-    manager = get_sandbox_manager()
-    sandbox_id = state.get("sandbox_id")
-
-    if not sandbox_id:
-        raise RuntimeError(
-            "Coder cannot run without a prepared sandbox."
+    diff = workspace.repo.git(f"diff --no-renames {base} HEAD")
+    budget = settings.AGENT_CONTEXT_CHARS // 2
+    user = (
+        f"TASK:\n{short(state['task'], 3000)}\n\n"
+        f"PLAN:\n{short(state['plan'], 1200)}\n\nDIFF:\n{short(diff, budget)}"
+    )
+    if len(diff) > budget:
+        user += (
+            "\nThe diff is longer than this. Read the rest with read_diff: "
+            + ", ".join(workspace.repo.changed_paths(base))
         )
 
-    # IMPORTANT:
-    # Refresh repository context on every attempt.
-    # This ensures retries use the latest workspace files,
-    # including changes made during the previous attempt.
-
-    current_repository_context = build_repository_context(
-        manager,
-        sandbox_id,
-    )
-
-    llm = get_llm()
-
-    response = invoke_llm_with_retry(llm, [
-        ("system", CODER_PROMPT),
-        (
-            "human",
-            f"""
-ORIGINAL TASK:
-{state["task"][:1000]}
-
-CURRENT REPOSITORY CONTEXT:
-{current_repository_context[:5000]}
-
-IMPLEMENTATION PLAN:
-{state.get("plan", "")[:2000]}
-
-PREVIOUS IMPLEMENTATION:
-{state.get("code_changes", "")[:3500]}
-
-REVIEW AND DEBUG FEEDBACK:
-{state.get("review_feedback", "")[:2000]}
-
-PREVIOUS EXECUTION RESULTS:
-{state.get("test_results", "")[:2000]}
-
-Generate the required file operations.
-
-For existing files, use exact old_text/new_text patches.
-For new files, use create operations.
-
-Return only valid JSON.
-"""
+    review = optional_loop(
+        notes, "Reviewer",
+        get_llm(), REVIEWER_PROMPT, user,
+        workspace.read_tools() + [Tool(
+            "read_diff", "Read the diff of one file.", {"path": TEXT},
+            lambda path, **_: short(workspace.repo.diff(base, path), 6000),
+            ("path",),
+        )],
+        Tool(
+            "submit_review", "Finish the review.",
+            {
+                "status": {**TEXT, "enum": ["approved", "rejected"]},
+                "reason": TEXT,
+                "issues": {"type": "array", "items": {
+                    "type": "object",
+                    "properties": {"file": TEXT, "problem": TEXT},
+                    "required": ["file", "problem"],
+                }},
+            },
+            submit, ("status", "reason"),
         ),
-    ])
+        settings.AGENT_REVIEWER_STEPS, emit,
+    ) or {"status": "not_finished", "reason": "", "issues": []}
+
+    emit("review", f"Review: {review['status']}. {review['reason']}", review)
+    rejected = review["status"] == "rejected"
 
     return {
-        "repository_context": current_repository_context,
-        "code_changes": response_text(response),
-        "review_feedback": "",
-        "is_approved": False,
+        "review": review,
+        "review_round": state.get("review_round", 0) + (1 if rejected else 0),
+        "notes": notes,
+        "feedback": "\n".join(
+            f"- {i.get('file')}: {i.get('problem')}" for i in review["issues"]
+        ) if rejected else "",
     }
 
 
-# --------------------------------------------------
-# REVIEWER AGENT
-# --------------------------------------------------
+# ------------------------------------------------------------------
+# Verification
+# ------------------------------------------------------------------
 
-def reviewer_node(state: AgentState):
+def verify_node(state: AgentState, config: RunnableConfig):
+    emit = emitter(config)
+    manager, sandbox_id = get_sandbox_manager(), state["sandbox_id"]
+    repo, base = GitWorkspace(manager, sandbox_id), state["base_commit"]
+    changing = state["mode"] == "change"
+    notes = list(state.get("notes", []))
+    checks, project = [], state["project"]
+    update = {"feedback": ""}
 
-    llm = get_llm()
+    # 1. Syntax and packages
+    changed = []
+    if changing:
+        changed = repo.git(
+            f"diff --name-only --diff-filter=d {base} HEAD"
+        ).splitlines()
+        errors = check_syntax(manager, sandbox_id, changed)
+        checks.append(make_check(
+            "Syntax of changed files", "syntax",
+            "failed" if errors else "passed", errors,
+        ))
 
-    response = invoke_llm_with_retry(llm, [
-        ("system", REVIEWER_PROMPT),
-        (
-            "human",
-            f"""
-TASK:
-{state["task"][:1000]}
+    if any(path.split("/")[-1] in MANIFESTS for path in changed):
+        emit("step", "Installing the changed packages.")
+        project, installed = install(manager, sandbox_id)
+        checks += installed
+    else:
+        for check in state["install_checks"]:
+            check = dict(check)
+            if check["status"] == "failed" and changing:
+                check["status"] = "preexisting"
+            checks.append(check)
 
-PLAN:
-{state.get("plan", "")[:1500]}
-
-REPOSITORY CONTEXT:
-{state.get("repository_context", "")[:1500]}
-
-GENERATED IMPLEMENTATION:
-{state.get("code_changes", "")[:3500]}
-
-Review the implementation.
-"""
-        ),
-    ])
-
-    feedback = response_text(response)
-
-    approved = (
-        "VERDICT: APPROVED" in feedback.upper()
-        and "VERDICT: REJECTED" not in feedback.upper()
+    # 2. The repository's own tests
+    emit("step", "Running the repository's tests.")
+    found, _ = test_checks(
+        manager, sandbox_id, project, state.get("baseline_tests")
     )
+    checks += found
+
+    # 3. Start the apps and open their pages
+    emit("step", "Starting the applications.")
+    apps = start_apps(manager, sandbox_id, project)
+    running, image = app_checks(manager, sandbox_id, apps, screenshot=True)
+
+    if changing and any(c["status"] == "failed" for c in running):
+        before = state.get("baseline_apps")
+        if before is None:
+            emit("step", "Checking if this was already broken before.")
+            before = original_app_checks(repo, base, project)
+            update["baseline_apps"] = before
+            apps = start_apps(manager, sandbox_id, project)
+        compare_with_baseline(running, before)
+
+    checks += running
+
+    # 4. Checks for this task, chosen by the Tester
+    runner = CheckRunner(manager, sandbox_id, apps)
+
+    if runner.apps:
+        if state.get("agent_checks"):
+            emit("step", "Running the same checks again.")
+            runner.replay(state["agent_checks"])
+        else:
+            result = run_tester(state, runner, notes, emit)
+            update["not_tested"] = result
+
+    saved = list(runner.records.values())
+    if not runner.apps:
+        # The apps no longer start, so earlier checks prove nothing now.
+        saved = state.get("agent_checks", [])
+    else:
+        checks += [record["check"] for record in saved]
+
+    ApplicationRunner(manager).stop_all(sandbox_id)
+    repo.restore_snapshot()
+
+    status, reason = judge(
+        checks,
+        state.get("review") if changing else None,
+        not changing
+        or task_is_proven(checks, changed, state.get("baseline_tests")),
+    )
+    emit("verification", reason, {"status": status})
 
     return {
-        "review_feedback": feedback,
-        "is_approved": approved,
+        **update,
+        "project": project,
+        "checks": checks,
+        "agent_checks": saved,
+        "screenshot": image,
+        "verification_status": status,
+        "verification_reason": reason,
+        "notes": notes,
     }
 
 
-# --------------------------------------------------
-# PARSE CODER JSON
-# --------------------------------------------------
-
-def parse_code_changes(raw_code: str):
-    """
-    Parse structured file operations returned by the Coder.
-
-    Detailed path and patch validation is handled by patch_applier.py.
-    """
-
-    if not isinstance(raw_code, str):
-        raise ValueError("Coder output must be a string.")
-
-    raw_code = raw_code.strip()
-
-    # Remove optional Markdown JSON fences.
-    if raw_code.startswith("```"):
-
-        lines = raw_code.splitlines()
-
-        if lines and lines[-1].strip() == "```":
-            lines = lines[:-1]
-
-        lines = lines[1:]
-        raw_code = "\n".join(lines)
-
-    start = raw_code.find("{")
-    end = raw_code.rfind("}")
-
-    if start == -1 or end == -1 or end < start:
-        raise ValueError(
-            "Coder did not return valid JSON."
-        )
-
+def original_app_checks(repo, base, project):
+    """The same app checks on the original code."""
+    manager, sandbox_id = repo.manager, repo.sandbox_id
+    repo.visit(base)
     try:
-        data = json.loads(raw_code[start:end + 1])
+        apps = start_apps(manager, sandbox_id, project)
+        return app_checks(manager, sandbox_id, apps)[0]
+    except Exception:
+        return []
+    finally:
+        ApplicationRunner(manager).stop_all(sandbox_id)
+        repo.visit("handover-work")
 
-    except json.JSONDecodeError as exc:
-        raise ValueError(
-            f"Coder returned malformed JSON: {exc}"
-        ) from exc
 
-    if not isinstance(data, dict):
-        raise ValueError(
-            "Coder output must be a JSON object."
+def run_tester(state, runner, notes, emit):
+    emit("step", "Tester is choosing checks for this task.")
+    workspace = Workspace(runner.manager, runner.sandbox_id)
+
+    user = f"TASK:\n{short(state['task'], 3000)}\n\nRUNNING APPS:\n" + "\n".join(
+        f"- {name} at {app['url']}" + (" (frontend)" if app["frontend"] else "")
+        for name, app in runner.apps.items()
+    )
+
+    if state["mode"] == "change":
+        diff = workspace.repo.git(f"diff --no-renames {state['base_commit']} HEAD")
+        user += f"\n\nTHE CHANGE TO TEST:\n{short(diff, 4000)}"
+    else:
+        user += "\n\n" + workspace.overview(
+            "route router app.get app.post fetch login", 2000
         )
 
-    files = data.get("files")
+    def finish(not_tested=None, **_):
+        return {"not_tested": [str(item) for item in not_tested or []]}
 
-    if not isinstance(files, list) or not files:
-        raise ValueError(
-            'Coder returned no files in the "files" list.'
-        )
+    result = optional_loop(
+        notes, "Tester",
+        get_llm(), TESTER_PROMPT, user,
+        workspace.read_tools() + runner.tools(),
+        Tool(
+            "finish_testing", "Finish. List what could not be tested.",
+            {"not_tested": TEXT_LIST}, finish,
+        ),
+        settings.AGENT_TESTER_STEPS, emit,
+    )
+    return (result or {}).get("not_tested", [])
 
-    if len(files) > 30:
-        raise ValueError(
-            "Too many files in one implementation."
-        )
 
-    for file in files:
+# ------------------------------------------------------------------
+# Debugger
+# ------------------------------------------------------------------
 
-        if not isinstance(file, dict):
-            raise ValueError(
-                "Each file operation must be an object."
-            )
+def debugger_node(state: AgentState, config: RunnableConfig):
+    emit = emitter(config)
+    emit("step", "Debugger is looking for the cause.")
+    workspace = Workspace(get_sandbox_manager(), state["sandbox_id"])
+    notes = list(state.get("notes", []))
+    failed = [c for c in state["checks"] if c["status"] == "failed"]
 
-        if not isinstance(file.get("path"), str):
-            raise ValueError(
-                "Each file operation needs a string path."
-            )
+    evidence = "\n\n".join(
+        f"FAILED: {c['name']}\n{clean(c['detail'], 1800)}" for c in failed[:4]
+    )
+    diff = workspace.repo.git(f"diff --no-renames {state['base_commit']} HEAD")
 
-        operation = file.get("operation")
-
-        if operation not in {"create", "patch"}:
-            raise ValueError(
-                f"Unsupported file operation: {operation!r}"
-            )
-
-    return data
-
-# --------------------------------------------------
-# BROWSER CHECK
-# --------------------------------------------------
-
-def run_browser_check(manager, sandbox_id, browser_url):
-
-    if not browser_url:
+    def submit(cause, instructions, wrong_checks=None, **_):
         return {
-            "browser_status": "skipped",
-            "browser_url": "",
-            "browser_title": "",
-            "browser_content": "",
-            "browser_screenshot": "",
-            "browser_console_errors": [],
-            "browser_page_errors": [],
+            "cause": cause, "instructions": instructions,
+            "wrong_checks": wrong_checks or [],
         }
 
-    manager.start_browser(sandbox_id)
-    # Fresh page: clears errors recorded during the previous attempt.
-    manager.close_browser(sandbox_id)
+    result = optional_loop(
+        notes, "Debugger",
+        get_llm(), DEBUGGER_PROMPT,
+        f"TASK:\n{short(state['task'], 2000)}\n\n{evidence}\n\n"
+        f"THE CHANGE:\n{short(diff, 4000)}",
+        workspace.read_tools() + [workspace.command_tool()],
+        Tool(
+            "submit_diagnosis", "Finish with the cause and the fix to make.",
+            {"cause": TEXT, "instructions": TEXT, "wrong_checks": TEXT_LIST},
+            submit, ("cause", "instructions"),
+        ),
+        settings.AGENT_DEBUGGER_STEPS, emit,
+    ) or {"cause": "", "instructions": "Fix the failed checks.",
+          "wrong_checks": []}
 
-    navigation = manager.navigate(
-        sandbox_id,
-        browser_url,
-    )
+    # Anything the Debugger ran must not end up in the change.
+    workspace.repo.restore_snapshot()
 
-    status = navigation.get("status")
+    if result["cause"]:
+        emit("diagnosis", result["cause"])
 
-    if status is not None and status >= 400:
-        raise RuntimeError(
-            f"Application returned HTTP status {status}"
-        )
+    agent_checks = []
+    for record in state.get("agent_checks", []):
+        if (
+            record["spec"]["name"] in result["wrong_checks"]
+            and not record.get("withdrawn")
+        ):
+            check = {
+                **record["check"], "status": "incomplete",
+                "detail": f"The agent says this check was wrong: "
+                f"{result['cause']}\n{record['check']['detail']}",
+            }
+            record = {**record, "check": check, "withdrawn": True}
+        agent_checks.append(record)
 
-    page_data = manager.get_page_content(sandbox_id)
-
-    screenshot_data = manager.screenshot(
-        sandbox_id,
-        "agent-run.png",
-    )
-
-    # This message only says that the sandbox uses http, not https.
-    console_errors = [
-        error
-        for error in manager.get_console_logs(sandbox_id)
-        if not error.startswith("The Cross-Origin-Opener-Policy header")
+    remaining = [
+        c["name"] for c in failed if c["name"] not in result["wrong_checks"]
+        or c.get("written_by") != "tester"
     ]
-    page_errors = manager.get_page_errors(sandbox_id)
 
     return {
-        "browser_status": "completed",
-        "browser_url": navigation.get(
-            "url",
-            browser_url,
-        ),
-        "browser_title": page_data.get("title", ""),
-        "browser_content": page_data.get("content", ""),
-        "browser_screenshot": screenshot_data.get("path", ""),
-        "browser_console_errors": console_errors or [],
-        "browser_page_errors": page_errors or [],
-    }
-
- 
-# --------------------------------------------------
-# DOCKER EXECUTOR NODE
-# --------------------------------------------------
-
-def executor_node(state: AgentState):
-
-    manager = get_sandbox_manager()
-    sandbox_id = state.get("sandbox_id")
-
-    setup_result = {
-        "status": "not_started",
-        "applications": [],
-    }
-
-    application_results = []
-    baseline_tests = state.get("baseline_tests")
-
-    try:
-
-        if not sandbox_id:
-            raise RuntimeError(
-                "Executor received no prepared sandbox."
-            )
-
-        if state.get("workspace_status") != "ready":
-            raise RuntimeError(
-                "Workspace is not ready."
-            )
-
-        # --------------------------------------------------
-        # 1. PARSE STRUCTURED FILE OPERATIONS
-        # --------------------------------------------------
-
-        patch_document = parse_code_changes(
-            state["code_changes"]
-        )
-
-        # --------------------------------------------------
-        # 2. BASELINE TESTS
-        # --------------------------------------------------
-
-        # Run before the first modification only.
-        # This helps distinguish pre-existing failures
-        # from failures introduced by our implementation.
-
-        if baseline_tests is None:
-
-            original_files = scan_repository(
-                manager,
-                sandbox_id,
-            )
-
-            original_project = detect_project(
-                original_files
-            )
-
-            install_dependencies(
-                manager,
-                sandbox_id,
-                original_project,
-            )
-
-            baseline_tests = run_tests(
-                manager,
-                sandbox_id,
-                original_project["applications"],
-                original_files,
-            )
-
-        # --------------------------------------------------
-        # 3. APPLY DETERMINISTIC PATCHES
-        # --------------------------------------------------
-
-        applied_changes = apply_changes_to_workspace(
-            manager=manager,
-            sandbox_id=sandbox_id,
-            document=patch_document,
-        )
-
-        changed_files = [
-            item["path"]
-            for item in applied_changes
-        ]
-
-        # --------------------------------------------------
-        # 4. SYNTAX VERIFICATION
-        # --------------------------------------------------
-
-        syntax_errors = check_syntax(
-            manager,
-            sandbox_id,
-            changed_files,
-        )
-
-        if syntax_errors:
-            raise RuntimeError(
-                "Syntax verification failed:\n"
-                + syntax_errors
-            )
-
-        # --------------------------------------------------
-        # 5. DETECT PROJECT
-        # --------------------------------------------------
-
-        project_files = scan_repository(
-            manager,
-            sandbox_id,
-        )
-
-        project_info = detect_project(
-            project_files
-        )
-
-        # --------------------------------------------------
-        # 6. INSTALL DEPENDENCIES
-        # --------------------------------------------------
-
-        setup_result = install_dependencies(
-            manager,
-            sandbox_id,
-            project_info,
-        )
-
-        if setup_result["status"] == "failed":
-
-            failure_details = []
-
-            for app in setup_result.get(
-                "applications",
-                [],
-            ):
-
-                if app["status"] == "failed":
-
-                    failure_details.append(
-                        f"Directory: {app.get('directory', '.')}\n"
-                        f"Command: {app.get('command')}\n"
-                        f"Exit code: {app.get('exit_code')}\n"
-                        f"Output: {app.get('output', '')}"
-                    )
-
-            raise RuntimeError(
-                "Dependency installation failed:\n"
-                + (
-                    "\n\n".join(failure_details)
-                    if failure_details
-                    else str(setup_result)
-                )
-            )
-
-        # --------------------------------------------------
-        # 7. RUN REPOSITORY TESTS
-        # --------------------------------------------------
-
-        repository_tests = run_tests(
-            manager,
-            sandbox_id,
-            project_info["applications"],
-            project_files,
-        )
-
-        execution_output = "\n".join(
-            f"[tests in {directory}] "
-            f"exit code {result['exit_code']}\n"
-            f"{result['output']}"
-            for directory, result in repository_tests.items()
-        )
-
-        # --------------------------------------------------
-        # 8. START APPLICATIONS
-        # --------------------------------------------------
-
-        runner = ApplicationRunner(manager)
-
-        # Stop previous servers before retrying.
-        runner.stop_all(sandbox_id)
-
-        application_result = runner.start_multiple(
-            sandbox_id=sandbox_id,
-            applications=project_info["applications"],
-        )
-
-        application_results = application_result["applications"]
-
-        if application_result["status"] == "failed":
-
-            raise RuntimeError(
-                "One or more applications failed to start:\n"
-                + "\n\n".join(
-                    f"{app['directory']}: {app['error']}"
-                    for app in application_results
-                    if app["status"] == "failed"
-                )
-            )
-
-        running = [
-            app
-            for app in application_results
-            if app["status"] == "running"
-        ]
-
-        # Prefer frontend for browser inspection.
-        frontend = next(
-            (
-                app
-                for app in running
-                if any(
-                    word in app["directory"].lower()
-                    for word in (
-                        "client",
-                        "frontend",
-                        "web",
-                    )
-                )
-            ),
-            running[0] if running else None,
-        )
-
-        browser_url = (
-            frontend["url"]
-            if frontend
-            else None
-        )
-
-        # --------------------------------------------------
-        # 9. BROWSER VERIFICATION
-        # --------------------------------------------------
-
-        browser_results = run_browser_check(
-            manager,
-            sandbox_id,
-            browser_url,
-        )
-
-        # --------------------------------------------------
-        # 10. RETURN EXECUTION RESULTS
-        # --------------------------------------------------
-
-        return {
-            "sandbox_id": sandbox_id,
-
-            "workspace_status": "ready",
-
-            "repository_status": state.get(
-                "repository_status",
-                "not_provided",
-            ),
-
-            "changed_files": changed_files,
-
-            "project_info": project_info,
-
-            "dependency_status": setup_result["status"],
-
-            "dependency_installation_results": (
-                setup_result.get("applications", [])
-            ),
-
-            "application_status": (
-                application_result["status"]
-                if application_result
-                else "not_started"
-            ),
-
-            "application_url": browser_url,
-
-            "application_results": application_results,
-
-            "baseline_tests": baseline_tests,
-
-            "repository_tests": repository_tests,
-
-            "execution_output": execution_output,
-
-            "execution_exit_code": 0,
-
-            "execution_status": "completed",
-
-            **browser_results,
-        }
-
-    except Exception as exc:
-
-        return {
-            "sandbox_id": sandbox_id,
-
-            "execution_output": str(exc),
-
-            "execution_exit_code": 1,
-
-            "execution_status": "failed",
-
-            "dependency_status": setup_result["status"],
-
-            "dependency_installation_results": (
-                setup_result.get("applications", [])
-            ),
-
-            "application_status": "failed",
-
-            "application_results": application_results,
-
-            "browser_status": "failed",
-
-            "browser_console_errors": [],
-
-            "browser_page_errors": [],
-
-            "baseline_tests": baseline_tests,
-
-            "repository_tests": {},
-        }
-
-# --------------------------------------------------
-# TESTER AGENT
-# --------------------------------------------------
-
-
-def tester_node(state: AgentState):
-
-    exit_code = state.get("execution_exit_code")
-
-    output = state.get("execution_output", "")
-
-    passed = (
-        exit_code == 0
-        and state.get("execution_status") == "completed"
-    )
-
-    # Check dependency installation.
-    if state.get("dependency_status") == "failed":
-        passed = False
-
-    dependency_results = state.get(
-        "dependency_installation_results",
-        [],
-    )
-
-    for app in dependency_results:
-        if app.get("status") == "failed":
-            passed = False
-
-    # Check application startup.
-    if state.get("application_status") == "failed":
-        passed = False
-
-    application_results = state.get(
-        "application_results",
-        [],
-    )
-
-    for app in application_results:
-        if app.get("status") == "failed":
-            passed = False
-
-    # Check browser execution.
-    if state.get("browser_status") == "failed":
-        passed = False
-
-    console_errors = state.get(
-        "browser_console_errors",
-        [],
-    )
-
-    page_errors = state.get(
-        "browser_page_errors",
-        [],
-    )
-
-    if console_errors or page_errors:
-        passed = False
-
-    # Compare the repository's tests with their result before the change.
-    baseline = state.get("baseline_tests") or {}
-    tests = state.get("repository_tests") or {}
-
-    def failed_before(directory):
-        return baseline.get(directory, {}).get("exit_code", 0) != 0
-
-    failing = [d for d, t in tests.items() if t["exit_code"] != 0]
-    broken = [d for d in failing if not failed_before(d)]
-    failing_before = [d for d in failing if failed_before(d)]
-
-    # Tests that existed before the change must still exist.
-    missing = [d for d in baseline if d not in tests]
-
-    if broken or missing:
-        passed = False
-
-    # "passed" needs real evidence: tests ran, or the app was opened.
-    has_evidence = (
-        any(t["exit_code"] == 0 for t in tests.values())
-        or state.get("browser_status") == "completed"
-    )
-
-    if not passed:
-        verification_status = "failed"
-    elif has_evidence and not failing_before:
-        verification_status = "passed"
-    else:
-        verification_status = "not_verified"
-
-    test_report = (
-        f"\nVERIFICATION STATUS: {verification_status}\n"
-        f"Test exit codes: { {d: t['exit_code'] for d, t in tests.items()} }\n"
-        f"Tests broken by this change: {broken}\n"
-        f"Tests already failing before the change: {failing_before}\n"
-    )
-
-    browser_status = state.get(
-        "browser_status",
-        "skipped",
-    )
-
-    # Build dependency installation report.
-    dependency_report = ""
-
-    if dependency_results:
-
-        dependency_report += "\nDEPENDENCY INSTALLATION DETAILS:\n"
-
-        for app in dependency_results:
-
-            dependency_report += (
-                f"\nDirectory: {app.get('directory', '.')}\n"
-                f"Status: {app.get('status', 'unknown')}\n"
-                f"Command: {app.get('command', 'unknown')}\n"
-                f"Exit code: {app.get('exit_code')}\n"
-                f"Output: {app.get('output', '')[:1000]}\n"
-            )
-
-    # Build application startup report.
-    application_report = ""
-
-    if application_results:
-
-        application_report += "\nAPPLICATION STARTUP DETAILS:\n"
-
-        for app in application_results:
-
-            application_report += (
-                f"\nDirectory: {app.get('directory', '.')}\n"
-                f"Status: {app.get('status', 'unknown')}\n"
-                f"Port: {app.get('port', 'unknown')}\n"
-                f"URL: {app.get('url') or 'Not available'}\n"
-            )
-
-            if app.get("error"):
-                application_report += (
-                    f"Error: {app['error']}\n"
-                )
-
-    if passed:
-
-        test_results = (
-            f"{test_report}\n"
-            f"Repository status: "
-            f"{state.get('repository_status', 'not_provided')}\n"
-            f"Project: {state.get('project_info', {})}\n"
-            f"Dependency installation: "
-            f"{state.get('dependency_status', 'unknown')}\n"
-            f"Application status: "
-            f"{state.get('application_status', 'not_started')}\n"
-            f"{dependency_report}"
-            f"{application_report}"
-        )
-
-        if browser_status == "completed":
-
-            test_results += (
-                "\nBROWSER CHECK COMPLETED.\n"
-                f"Page title: {state.get('browser_title', '')}\n"
-                f"Page content: "
-                f"{state.get('browser_content', '')[:1500]}\n"
-                f"Screenshot: "
-                f"{state.get('browser_screenshot', '')}\n"
-                f"Console errors: {console_errors}\n"
-                f"Page errors: {page_errors}\n"
-            )
-
-        else:
-
-            test_results += "\nBrowser check skipped.\n"
-
-  
-
-    else:
-
-        test_results = (
-            "VERIFICATION FAILED.\n"
-            f"{test_report}"
-            f"Exit code: {exit_code}\n"
-            f"Execution output:\n{output[-700:]}\n"
-            f"Dependency status: "
-            f"{state.get('dependency_status')}\n"
-            f"Application status: "
-            f"{state.get('application_status')}\n"
-            f"Browser status: {browser_status}\n"
-            f"Console errors: {console_errors}\n"
-            f"Page errors: {page_errors}\n"
-            f"{dependency_report}"
-            f"{application_report}"
-        )
-
-    return {
-        "test_results": test_results,
-        "verification_status": verification_status,
-        # None = not verified: no retry, but not a pass either.
-        "tests_passed": (
-            None if verification_status == "not_verified" else passed
-        ),
-    }
-
-# --------------------------------------------------
-# DEBUGGER AGENT
-# --------------------------------------------------
-
-def debugger_node(state: AgentState):
-
-    llm = get_llm()
-
-    response = invoke_llm_with_retry(llm, [
-        ("system", DEBUGGER_PROMPT),
-        (
-            "human",
-            f"""
-ORIGINAL TASK:
-{state["task"][:1000]}
-
-REPOSITORY CONTEXT:
-{state.get("repository_context", "")[:1500]}
-
-IMPLEMENTATION PLAN:
-{state.get("plan", "")[:1500]}
-
-GENERATED CODE:
-{state.get("code_changes", "")[:3500]}
-
-REVIEW FEEDBACK:
-{state.get("review_feedback", "")[:1200]}
-
-EXECUTION AND TEST RESULTS:
-{state.get("test_results", "")[:1200]}
-
-Suggest specific corrections for the Coder.
-"""
-        ),
-    ])
-
-    return {
-        "review_feedback": response_text(response),
+        "agent_checks": agent_checks,
         "retry_count": state.get("retry_count", 0) + 1,
+        "notes": notes,
+        # Nothing left to fix: go straight back to verification.
+        "feedback": (
+            f"{result['cause']}\n{result['instructions']}\n\n"
+            f"EVIDENCE:\n{clean(evidence, 1800)}" if remaining else ""
+        ),
     }
 
 
-# --------------------------------------------------
-# FINAL RESPONSE
-# --------------------------------------------------
+# ------------------------------------------------------------------
+# Result
+# ------------------------------------------------------------------
 
+def final_response_node(state: AgentState, config: RunnableConfig):
+    result = {
+        "mode": state.get("mode"),
+        "plan": state.get("plan"),
+        "summary": state.get("summary", ""),
+        "base_commit": state.get("base_commit"),
+        "repository_url": state.get("repository_url"),
+        "repository_branch": state.get("repository_branch"),
+        "review": state.get("review"),
+        "checks": state.get("checks", []),
+        "not_tested": state.get("not_tested", []),
+        "verification_status": state.get("verification_status"),
+        "verification_reason": state.get("verification_reason"),
+        "screenshot": state.get("screenshot"),
+        "retry_count": state.get("retry_count", 0),
+        "notes": state.get("notes", []),
+        "changes": [],
+    }
 
-def final_response_node(state: AgentState):
+    if state.get("workspace_status") != "ready":
+        outcome = "failed"
+        message = f"The workspace could not be prepared.\n{state.get('error')}"
 
-    sandbox_id = state.get("sandbox_id")
+    elif state["mode"] == "blocked":
+        outcome = "failed"
+        message = f"HandOver could not do this task.\n{state['plan']}"
 
-    dependency_results = state.get(
-        "dependency_installation_results",
-        [],
-    )
-
-    application_results = state.get(
-        "application_results",
-        [],
-    )
-
-    if (
-        state.get("tests_passed")
-        and state.get("is_approved")
-    ):
-
+    elif state["mode"] == "test":
+        outcome = "completed"
         message = (
-            "IMPLEMENTATION COMPLETED SUCCESSFULLY.\n\n"
-            "Code review: Approved\n"
-            "Docker verification: Passed\n"
+            "Testing finished. No files were changed.\n"
+            + state["verification_reason"]
         )
 
-        if state.get("repository_status") == "cloned":
-            message += "Repository: Cloned successfully\n"
-
-        message += (
-            f"Dependency installation: "
-            f"{state.get('dependency_status', 'unknown')}\n"
-        )
-
-        if dependency_results:
-
-            message += "\nDEPENDENCY INSTALLATION RESULTS:\n"
-
-            for app in dependency_results:
-                message += (
-                    f"- {app.get('directory', '.')}: "
-                    f"{app.get('status', 'unknown')}\n"
-                )
-
-        message += (
-            f"\nApplication status: "
-            f"{state.get('application_status', 'not_started')}\n"
-        )
-
-        if application_results:
-
-            message += "\nAPPLICATION STARTUP RESULTS:\n"
-
-            for app in application_results:
-
-                message += (
-                    f"- Directory: {app.get('directory', '.')}\n"
-                    f"  Status: {app.get('status', 'unknown')}\n"
-                    f"  Port: {app.get('port', 'unknown')}\n"
-                    f"  URL: {app.get('url') or 'Not available'}\n"
-                )
-
-                if app.get("error"):
-                    message += f"  Error: {app['error']}\n"
-
-        elif state.get("application_url"):
-
-            message += (
-                f"Application URL: "
-                f"{state['application_url']}\n"
-            )
-
-        if state.get("browser_status") == "completed":
-            message += (
-                "\nBrowser inspection: Completed successfully\n"
-                f"Page title: {state.get('browser_title', '')}\n"
-            )
-
-        else:
-            message += (
-                "\nBrowser inspection: "
-                f"{state.get('browser_status', 'skipped')}\n"
-            )
-
-    elif (
-        state.get("is_approved")
-        and state.get("verification_status") == "not_verified"
-    ):
-
+    elif not state.get("has_changes"):
+        outcome = "failed"
         message = (
-            "CODE GENERATED AND REVIEWED, BUT NOT VERIFIED.\n"
-            "No passing tests or runnable application were found. "
-            "Please review the change yourself.\n\n"
-            f"{state.get('test_results', '')}"
-        )
-
-    elif state.get("workspace_status") == "failed":
-
-        message = (
-            "WORKSPACE PREPARATION FAILED.\n"
-            "Check repository cloning and Docker errors.\n"
-            f"Details: {state.get('execution_output', '')}"
-        )
-
-    elif state.get("is_approved"):
-
-        message = (
-            "CODE REVIEW APPROVED, BUT VERIFICATION FAILED.\n\n"
-            f"Execution status: "
-            f"{state.get('execution_status', 'unknown')}\n"
-            f"Dependency status: "
-            f"{state.get('dependency_status', 'unknown')}\n"
-            f"Application status: "
-            f"{state.get('application_status', 'unknown')}\n"
-            f"Browser status: "
-            f"{state.get('browser_status', 'unknown')}\n\n"
-            f"Execution details:\n"
-            f"{state.get('execution_output', '')}\n\n"
-            f"Test results:\n"
-            f"{state.get('test_results', '')}"
+            f"HandOver could not do this task.\n{state['error']}"
+            if state.get("error") else
+            "The agent did not make any change. The steps below show the "
+            "problems it had."
         )
 
     else:
-
-        message = (
-            "IMPLEMENTATION COULD NOT BE APPROVED.\n\n"
-            f"Review feedback:\n"
-            f"{state.get('review_feedback', '')}\n\n"
-            f"Test results:\n"
-            f"{state.get('test_results', '')}"
+        repo = GitWorkspace(get_sandbox_manager(), state["sandbox_id"])
+        collected = repo.collect(state["base_commit"])
+        result["changes"] = collected["changes"]
+        result["changes_hash"] = collected["changes_hash"]
+        # Keys that start with "_" never leave the backend.
+        result["_files"] = collected["files"]
+        result["_patch"] = collected["patch"]
+        outcome = "awaiting_approval"
+        message = "The change is ready for your review.\n" + state.get(
+            "verification_reason", ""
         )
 
-    return {
-        "final_response": message,
-        "sandbox_id": sandbox_id,
-    }
+    result["outcome"] = outcome
+    result["final_response"] = message
+    return {"result": result, "final_response": message}
