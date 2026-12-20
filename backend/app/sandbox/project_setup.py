@@ -31,8 +31,9 @@ def get_install_command(project_info: dict[str, Any]) -> str | None:
         if framework == "django":
             return (
                 prefix
+                + "if [ -f requirements.txt ]; then "
                 + "python3 -m venv .venv && "
-                + ".venv/bin/pip install -r requirements.txt"
+                + ".venv/bin/pip install -r requirements.txt; fi"
             )
 
         return (
@@ -99,12 +100,17 @@ def install_dependencies(
                 "command": command,
             })
 
-    all_completed = bool(results) and all(
-        result["status"] == "completed"
-        for result in results
-    )
+    statuses = {result["status"] for result in results}
+
+    # "skipped" means there was nothing to install. That is not a failure.
+    if "failed" in statuses:
+        status = "failed"
+    elif "completed" in statuses:
+        status = "completed"
+    else:
+        status = "skipped"
 
     return {
-        "status": "completed" if all_completed else "failed",
+        "status": status,
         "applications": results,
     }

@@ -162,16 +162,19 @@ def save_workflow_result(task_id, run_id, result):
         if not task or not run:
             raise ValueError("Task or AgentRun not found.")
 
-        run.status = (
-            "failed" if task_failed else "completed"
-        )
+        if task_failed:
+            final_status = "failed"
+        elif result.get("verification_status") == "not_verified":
+            final_status = "needs_review"
+        else:
+            final_status = "completed"
+
+        run.status = final_status
 
         run.output_data = output_data
         run.completed_at = datetime.now(timezone.utc)
 
-        task.status = (
-            "failed" if task_failed else "completed"
-        )
+        task.status = final_status
 
         if task_failed:
 
@@ -207,9 +210,11 @@ def save_workflow_result(task_id, run_id, result):
                 db,
                 EventCreate(
                     agent_run_id=run.id,
-                    event_type="workflow_completed",
+                    event_type=f"workflow_{final_status}",
                     description=(
                         "Agent workflow completed successfully."
+                        if final_status == "completed"
+                        else "Code generated, but it could not be verified."
                     ),
                     event_data={},
                 ),

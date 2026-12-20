@@ -61,27 +61,44 @@ def detect_project(files: list[str]) -> dict[str, Any]:
         })
 
     # Find Python applications using their existing root-level conventions.
-    python_application = None
+    # Find every Python application, including subfolders like backend/.
+    python_markers = {"manage.py", "requirements.txt", "pyproject.toml"}
 
-    if "manage.py" in file_set:
-        python_application = {
+    python_directories = sorted(
+        {
+            str(PurePosixPath(path).parent)
+            for path in file_set
+            if PurePosixPath(path).name in python_markers
+        },
+        key=lambda d: (0 if d == "." else d.count("/") + 1, d),
+    )
+
+    python_applications = []
+
+    for directory in python_directories:
+
+        # Skip folders inside an already detected Python application.
+        if any(
+            app["directory"] == "."
+            or directory.startswith(app["directory"] + "/")
+            for app in python_applications
+        ):
+            continue
+
+        prefix = "" if directory == "." else f"{directory}/"
+
+        python_applications.append({
             "type": "python",
-            "framework": "django",
-            "directory": ".",
+            "framework": (
+                "django"
+                if f"{prefix}manage.py" in file_set
+                else "python"
+            ),
+            "directory": directory,
             "package_manager": "pip",
-        }
-    elif "requirements.txt" in file_set or "pyproject.toml" in file_set:
-        python_application = {
-            "type": "python",
-            "framework": "python",
-            "directory": ".",
-            "package_manager": "pip",
-        }
+        })
 
-    applications = node_applications.copy()
-
-    if python_application:
-        applications.append(python_application)
+    applications = node_applications + python_applications
 
     # Preserve the existing project information for single applications.
     if len(applications) == 1:
