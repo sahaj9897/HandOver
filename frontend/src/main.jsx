@@ -6,6 +6,6 @@ import HandOver from './pages/Homepage.jsx'
 
 createRoot(document.getElementById('root')).render(
   <StrictMode>
-    <HandOver/>
+    <App/>
   </StrictMode>,
 )

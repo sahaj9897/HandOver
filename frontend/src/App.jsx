@@ -1,21 +1,19 @@
-
-import { useEffect, useState } from "react";
-import { checkBackend } from "./services/api";
+import { BrowserRouter, Routes, Route } from "react-router-dom";
+import HandOver from "./pages/Homepage.jsx";
+import SignupPage from "./pages/Signup.jsx";
+import Login from "./pages/Login.jsx";
+import LandingPage from "./pages/LandingPage.jsx";
 
 function App() {
-  const [status, setStatus] = useState("Checking backend...");
-
-  useEffect(() => {
-    checkBackend()
-      .then((data) => setStatus(data.status))
-      .catch(() => setStatus("Backend connection failed"));
-  }, []);
-
   return (
-    <div>
-      <h1>AI Software Engineering Platform</h1>
-      <p>Backend Status: {status}</p>
-    </div>
+    <BrowserRouter>
+      <Routes>
+        <Route path="/home" element={<HandOver />} />
+        <Route path="/login" element={<Login />} />
+        <Route path="/signup" element={<SignupPage />} />
+        <Route path="/" element={<LandingPage />} />
+      </Routes>
+    </BrowserRouter>
   );
 }
 
