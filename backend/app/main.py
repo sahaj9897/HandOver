@@ -10,6 +10,7 @@ from app.api.routes import agent_runs
 from app.api.routes import messages
 from app.api.routes import events
 from app.api.routes import github
+from app.api.routes import auth
 
 
 
@@ -32,6 +33,7 @@ app.include_router(tasks.router, prefix="/api")
 app.include_router(agent_runs.router, prefix="/api")
 app.include_router(messages.router, prefix="/api")
 app.include_router(events.router, prefix="/api")
+app.include_router(auth.router, prefix="/api")
 app.include_router(github.router, prefix="/api")
 
 

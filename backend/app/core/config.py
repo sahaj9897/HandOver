@@ -6,6 +6,14 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 class Settings(BaseSettings):
     DATABASE_URL: str
 
+    # Authentication settings
+    JWT_SECRET_KEY: str
+    JWT_ALGORITHM: str = "HS256"
+    ACCESS_TOKEN_EXPIRE_MINUTES: int = 60
+
+    AUTH_COOKIE_NAME: str = "handover_access_token"
+    AUTH_COOKIE_SECURE: bool = False
+
     LLM_PROVIDER: str = "groq"
     LLM_MODEL: str
     LLM_TEMPERATURE: float = 0
